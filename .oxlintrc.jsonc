@@ -37,7 +37,7 @@
       }
     },
     {
-      "files": ["src/**/*.test.ts", "extensions/**/*.test.ts"],
+      "files": ["src/**/*.test.ts", "extensions/**/*.test.ts", "test/**/*.test.ts"],
       // Vitest's asymmetric matchers return any, so object assertions trigger this rule.
       "rules": { "typescript/no-unsafe-assignment": "off" }
     }

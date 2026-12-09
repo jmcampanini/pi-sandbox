@@ -1,9 +1,9 @@
 /** Extra reach a command gets on top of the default sandbox. Paths may start with `~` or be relative to the command's directory. */
-export interface SpecificAccess {
+export type SpecificAccess = {
 	network: boolean;
 	write: string[];
 	read: string[];
-}
+};
 
 /** How a command runs: in the default sandbox, in the sandbox with extras, or with no sandbox. */
 export type Access = "sandbox" | "full" | SpecificAccess;

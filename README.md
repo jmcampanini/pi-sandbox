@@ -51,6 +51,8 @@ A host turns a tool call into a sandboxed run with these, in order.
 
 The paths kept open for a session and its network switch are plain data that the host stores and passes in.
 
+[test/pi-durable](test/pi-durable/fit.test.ts) runs these steps inside a [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) harness. Its `bash` tool stores a review that stopped at a question as the call's checkpoint, parks on a signal, and resumes with the answer, across a restart of the harness. It is the place to start from for a pi-durable app.
+
 
 ## Limits
 

@@ -4,10 +4,10 @@ import type { Access, SpecificAccess } from "../engine/access.ts";
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 /** What the model asked for beyond the default sandbox, and why. */
-export interface Escalation {
+export type Escalation = {
 	reason: string;
 	access: "full" | SpecificAccess;
-}
+};
 
 /**
  * One tool call waiting for a decision. Stages read it and never change it. Every bash call is reviewed, with
@@ -26,7 +26,7 @@ export function accessAsked(request: Request): Access {
 }
 
 /** Something a stage needs answered before it can decide. */
-export interface Question {
+export type Question = {
 	/** What is asked. */
 	prompt: string;
 	/** What the question is about. */
@@ -35,7 +35,7 @@ export interface Question {
 	choices: { id: string; label: string }[];
 	/** Free text the answer may carry. `with` limits it to these choices. */
 	note?: { prompt: string; with?: string[] };
-}
+};
 
 /** `"dismissed"` is a person closing the question, and `"nobody"` is no person to ask or none who answered in time. */
 export type Answer = { choice?: string; text?: string } | { unanswered: "dismissed" | "nobody" };
@@ -47,48 +47,48 @@ export type Outcome =
 	| { outcome: "pass"; reason?: string; data?: Json };
 
 /** Stops the review until the question has an answer. The stage is then asked again, with the answer. */
-export interface Ask {
+export type Ask = {
 	outcome: "ask";
 	question: Question;
-}
+};
 
 /** What one stage did. */
-export interface Step {
+export type Step = {
 	stage: string;
 	outcome: Outcome;
 	/** The stage threw. Its outcome is what `onError` made of that, with what it threw as the reason. */
 	failed?: true;
 	/** The stage only advises, so its approve or deny decided nothing. */
 	advisory?: true;
-}
+};
 
-export interface Approved {
+export type Approved = {
 	is: "approved";
 	by: string;
 	access: Access;
 	reason: string;
-}
+};
 
-export interface Denied {
+export type Denied = {
 	is: "denied";
 	by: string;
 	reason: string;
 	/** Nobody's judgment made this denial: a stage failed, alone or on the way to no decision. */
 	failed?: true;
-}
+};
 
-export interface Waiting {
+export type Waiting = {
 	is: "waiting";
 	stage: string;
 	question: Question;
-}
+};
 
 /** A review as far as it has come: its request, every stage that finished, in order, and where it stands. */
-export interface ReviewOf<State> {
+export type ReviewOf<State> = {
 	request: Request;
 	steps: Step[];
 	state: State;
-}
+};
 
 export type Review = ReviewOf<Approved> | ReviewOf<Denied> | ReviewOf<Waiting>;
 
@@ -99,14 +99,14 @@ export type Reviewer = (
 	answer?: Answer,
 ) => Outcome | Ask | Promise<Outcome | Ask>;
 
-export interface Stage {
+export type Stage = {
 	id: string;
 	/** What a thrown error counts as. A stage that only advises never denies, so its error is a pass either way. */
 	onError: "deny" | "pass";
 	/** A stage that only informs later stages: its approve or deny is recorded and the review goes on. */
 	advisory: boolean;
 	review: Reviewer;
-}
+};
 
 /** `by` of a denial no stage made. */
 export const PIPELINE = "pipeline";
