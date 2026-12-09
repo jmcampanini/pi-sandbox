@@ -1,0 +1,19 @@
+{
+  "name": "@jmcampanini/pi-sandbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "An operating system sandbox for coding agents, with a review pipeline for requests that need more access.",
+  "exports": {
+    "./engine": "./src/engine/index.ts"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "typescript": "7.0.2",
+    "vite": "8.4.1",
+    "vitest": "5.1.2"
+  }
+}
