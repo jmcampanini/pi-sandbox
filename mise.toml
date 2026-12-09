@@ -23,29 +23,29 @@ sources = ["package.json", "package-lock.json"]
 outputs = ["node_modules/.package-lock.json"]
 
 [tasks.typecheck]
-description = "Typecheck the library."
+description = "Typecheck the library and the extension."
 depends = ["install"]
 run = "tsc --noEmit"
 
 [tasks.lint-typescript]
 description = "Lint TypeScript with type-aware Oxlint rules."
 depends = ["install"]
-run = "oxlint src vitest.config.ts"
+run = "oxlint src extensions vitest.config.ts"
 
 [tasks.lint-fix]
 description = "Apply safe Oxlint fixes to TypeScript."
 depends = ["install"]
-run = "oxlint --fix src vitest.config.ts"
+run = "oxlint --fix src extensions vitest.config.ts"
 
 [tasks.format-check]
 description = "Check TypeScript formatting without changing files."
 depends = ["install"]
-run = "oxfmt --check 'src/**/*.ts' vitest.config.ts"
+run = "oxfmt --check 'src/**/*.ts' 'extensions/**/*.ts' vitest.config.ts"
 
 [tasks.format]
 description = "Format TypeScript with Oxfmt."
 depends = ["install"]
-run = "oxfmt --write 'src/**/*.ts' vitest.config.ts"
+run = "oxfmt --write 'src/**/*.ts' 'extensions/**/*.ts' vitest.config.ts"
 
 [tasks.test]
 description = "Run the tests."

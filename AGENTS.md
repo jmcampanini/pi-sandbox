@@ -3,3 +3,4 @@
 - Run `mise run lint-fix` for safe TypeScript lint fixes, then `mise run format` for TypeScript formatting.
 - Set `SANDBOX_TESTS=required` when a change must be proven in a real sandbox, because the tests that start one are skipped on a machine that has none.
 - Do not add test-run results or "Tested with/against" version notes to READMEs.
+- Keep `extensions/sandbox/README.md` saying what the extension does, how to configure it, and its limits, and keep the root README.md saying what the library's modules do.

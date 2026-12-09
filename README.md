@@ -2,17 +2,23 @@
 
 An operating system sandbox for coding agents, with a review pipeline for requests that need more access. Linux uses [Bubblewrap](https://github.com/containers/bubblewrap) and macOS uses Seatbelt (`sandbox-exec`).
 
-The library under `src/` imports no agent harness, so the same sandbox serves any of them.
+The repository holds two things.
+
+- **[The sandbox extension for Pi](extensions/sandbox/README.md)** runs the model's `bash` commands and its `read`, `write`, and `edit` tools in the sandbox and reviews requests for more access through a pipeline of rules, a reviewing model, and a prompt to you. Its README covers installing it, its settings, and its limits.
+- **The library** under `src/` is what the extension is built from. It imports no agent harness, so the same sandbox serves any of them.
+
+Planned work is in [ROADMAP.md](ROADMAP.md).
 
 
-## Modules
+## The library
 
 - **engine** confines one program. It turns path rules and a grant into a policy, starts a program under that policy, runs file reads and writes inside the same sandbox, and reads a failed command's output for signs that the sandbox blocked it.
 - **pipeline** reviews a request for more access. It runs a list of stages over the request and records what each one did, and it holds the `sandbox-by-default`, `rules`, and `human` stage types.
 - **model-reviewer** is the `model` stage type, which asks a model to approve or deny.
+- **The main entry** joins the three. It reads a host's `sandbox` settings and holds the steps of a tool call that are the same in every harness.
 
 
-## What a sandboxed program can do
+### What a sandboxed program can do
 
 A policy gives each path one of three reaches.
 - `"write"` lets a program read and change it.
@@ -22,24 +28,28 @@ A policy gives each path one of three reaches.
 A path no rule covers can be read and not changed. When rules are nested, the deepest one decides. The repository's git folder is writable, and git's `hooks` and `config` stay read-only whatever is granted, since each can make a later command run outside the sandbox. A host can name more folders that stay read-only the same way.
 
 
-## How a request is reviewed
+### How a request is reviewed
 
-A request passes through the stages in order. Each stage approves it with some access, denies it with a reason for the model, or passes it on. A request no stage decides is denied.
-
-| Type | What it does |
-|---|---|
-| `sandbox-by-default` | Approves a command with no escalation, to run in the default sandbox. Passes an escalation or a file change on. |
-| `rules` | Decides from a command's words, using rules you write. Passes a file change on. |
-| `model` | Asks a model to approve or deny. |
-| `human` | Asks a person. Passes when nobody could be asked. |
-
-Every stage has a `type`. It also takes an `id`, which defaults to the type and must be written out when two stages share one, `onError` (`"deny"` or `"pass"`, default `"deny"`), which says what a failing stage counts as, and `advisory` (default `false`), which turns the stage's decision into a note for later stages.
+A request passes through the stages in order. Each stage approves it with some access, denies it with a reason for the model, or passes it on. A request no stage decides is denied. The extension's README lists the [stage types and their settings](extensions/sandbox/README.md#stages).
 
 A stage can stop the review to ask a question. The review is then a plain JSON value that holds the request, what every earlier stage did, and the question. `resume` takes that value with the answer and goes on from the stage that asked, so a host can wait in place or store the review and come back to it after a restart.
 
 A question has a prompt, the detail it is about, choices, and room for a note in the answer. With no choices it is answered with text alone. A host with nobody to ask says so as its answer, and the human stage passes.
 
 A host can add stage types of its own, which settings can then name. A stage type says which settings it takes, reads them, and builds its stage for one tool call.
+
+
+### The steps of a call
+
+A host turns a tool call into a sandboxed run with these, in order.
+
+- `readSettings` reads the `sandbox` settings once, and `openSandbox` puts them together with what the session holds into what a call runs with, or says why nothing can run.
+- `bashRequest` and `changeRequest` lay a call out as the request to review. An escalation keeps only what the sandbox does not already give.
+- `review` and `resume` decide the request with the stages `stagesFor` builds.
+- `policyFor` and `approvedLaunch` give the policy and the launch for what was approved, and `denialText` words a denial for the model.
+- `run` starts the launch, and `blockHint` reads a failed command's output for signs of a block.
+
+The paths kept open for a session and its network switch are plain data that the host stores and passes in.
 
 
 ## Limits
@@ -52,6 +62,7 @@ A host can add stage types of its own, which settings can then name. A stage typ
 - Deny rules in a `rules` stage are best effort. A command run through `bash -c`, `env`, `xargs`, or a script is not matched.
 - A model stage judges only what it is shown, and text in a tool result can mislead it.
 - A command or a change too large for a model stage to read whole fails that stage.
+- Nothing builds or publishes the library, so a program outside this repository has no supported way to install it yet.
 
 
 ## License
