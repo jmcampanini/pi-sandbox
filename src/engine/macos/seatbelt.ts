@@ -22,8 +22,8 @@ const NETWORK_SERVICES = [
 ];
 
 /**
- * The devices a command writes to as a matter of course, such as /dev/null. A rule or a protection for a folder
- * above them leaves them as they are, and only one that names them changes them.
+ * The devices a command writes to as a matter of course, such as /dev/null. A protection for a folder above them
+ * leaves them as they are, so that a host can protect the root folder and still run a shell.
  */
 const DEVICES = "/dev";
 
@@ -35,7 +35,7 @@ const DEVICES = "/dev";
  */
 export function seatbeltProfile(policy: Policy): string {
 	const subpath = (path: string): string => `(subpath ${quote(path)})`;
-	const denyWrite = (path: string, except?: string): string => {
+	const protect = ({ path, except }: { path: string; except?: string }): string => {
 		const left = [
 			...(except === undefined ? [] : [except]),
 			...(path !== DEVICES && isInside(DEVICES, path) ? [DEVICES] : []),
@@ -60,9 +60,9 @@ export function seatbeltProfile(policy: Policy): string {
 		`(allow file-write* ${subpath(DEVICES)})`,
 		...rules.flatMap(({ path, mode }) => [
 			`(${mode === "deny" ? "deny" : "allow"} file-read* ${subpath(path)})`,
-			mode === "write" ? `(allow file-write* ${subpath(path)})` : denyWrite(path),
+			`(${mode === "write" ? "allow" : "deny"} file-write* ${subpath(path)})`,
 		]),
-		...policy.readOnly.map(({ path, except }) => denyWrite(path, except)),
+		...policy.readOnly.map(protect),
 		...(held.length > 0
 			? [`(deny file-write-unlink ${held.map((path) => `(literal ${quote(path)})`).join(" ")})`]
 			: []),

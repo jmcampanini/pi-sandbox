@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { Policy } from "../policy.ts";
 import { seatbeltProfile } from "./seatbelt.ts";
 
 const SERVICES =
@@ -82,18 +83,21 @@ describe("seatbeltProfile", () => {
 		expect(profile.split("\n").at(-1)).toBe('(deny file-write-unlink (literal "/repo/third-party") (literal "/repo"))');
 	});
 
-	it("leaves the writes to /dev alone under a rule or a protection for a folder above it", () => {
-		const profile = seatbeltProfile({
-			network: true,
-			paths: [{ path: "/", mode: "read" }],
-			readOnly: [{ path: "/", placeholder: "none" }],
-		});
+	it("leaves the writes to /dev alone under a protection for a folder above it, and denies them under a rule for one", () => {
+		const above = (policy: { paths: Policy["paths"]; readOnly: Policy["readOnly"] }) =>
+			seatbeltProfile({ network: true, ...policy })
+				.split("\n")
+				.filter((line) => line.includes("file-write*"));
 
-		expect(profile.split("\n").slice(-4)).toEqual([
+		expect(above({ paths: [], readOnly: [{ path: "/", placeholder: "none" }] })).toEqual([
+			"(deny file-write*)",
 			'(allow file-write* (subpath "/dev"))',
-			'(allow file-read* (subpath "/"))',
 			'(deny file-write* (require-all (subpath "/") (require-not (subpath "/dev"))))',
-			'(deny file-write* (require-all (subpath "/") (require-not (subpath "/dev"))))',
+		]);
+		expect(above({ paths: [{ path: "/", mode: "read" }], readOnly: [] })).toEqual([
+			"(deny file-write*)",
+			'(allow file-write* (subpath "/dev"))',
+			'(deny file-write* (subpath "/"))',
 		]);
 	});
 
