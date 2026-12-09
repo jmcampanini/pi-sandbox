@@ -74,6 +74,12 @@ export function resolvePolicy(base: PolicyBase, access: "sandbox" | SpecificAcce
 	const absolute = (path: string): string => absolutePath(path, where);
 
 	const granted = access === "sandbox" ? { network: false, write: [], read: [] } : access;
+	const relative = [...granted.write, ...granted.read].find((path) => !isAbsolute(path));
+	if (relative !== undefined) {
+		throw new Error(
+			`The granted path ${relative} is not absolute. Make a grant's paths absolute where the grant is accepted, with absolutePath.`,
+		);
+	}
 	const git = gitPaths(absolute("."));
 	const readOnly: ProtectedPath[] = [
 		...base.protected.map((folder) => ({ path: absolute(folder), placeholder: "folder" as const })),

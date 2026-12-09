@@ -1,4 +1,8 @@
-/** Extra reach a command gets on top of the default sandbox. Paths may start with `~` or be relative to the command's directory. */
+/**
+ * Extra reach a command gets on top of the default sandbox. As a person or a model writes it, a path may start with
+ * `~` or be relative to the command's directory. Whoever accepts the access makes its paths absolute, and
+ * `resolvePolicy` takes no other kind.
+ */
 export interface SpecificAccess {
 	network: boolean;
 	write: string[];

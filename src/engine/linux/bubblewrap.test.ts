@@ -220,6 +220,22 @@ describe("planBubblewrap", () => {
 		expect(plan.args).toEqual([...BASE, "--ro-bind-try", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
 	});
 
+	it("keeps the sandbox's own /dev and /proc when one is protected, or a folder above them is", () => {
+		const plan = planBubblewrap(
+			{
+				...POLICY,
+				readOnly: [
+					{ path: "/", placeholder: "none" },
+					{ path: "/dev", placeholder: "none" },
+					{ path: "/proc", placeholder: "none" },
+				],
+			},
+			kinds({ "/": "folder", "/dev": "folder", "/proc": "folder" }),
+		);
+
+		expect(plan.args).toEqual([...BASE, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+	});
+
 	it("keeps the host's /proc, read-only, when it cannot mount its own, under a rule that reads a folder above it", () => {
 		const plan = planBubblewrap({ ...POLICY, paths: [{ path: "/", mode: "read" }] }, kinds({}), "inherited");
 
@@ -311,6 +327,19 @@ describe("planBubblewrap", () => {
 			except: "/main/.git/worktrees/mine",
 		};
 		const known = kinds({ "/main": "folder", "/main/.git/worktrees": "folder" });
+
+		it("stays read-only when another protection covers it", () => {
+			const plan = planBubblewrap(
+				{
+					...POLICY,
+					paths: [{ path: "/main/.git", mode: "write" }],
+					readOnly: [{ path: "/main/.git/worktrees", placeholder: "folder" }, records],
+				},
+				known,
+			);
+
+			expect(plan.args.slice(-3)).toEqual(["--ro-bind-try", "/main/.git/worktrees/mine", "/main/.git/worktrees/mine"]);
+		});
 
 		it("stays writable inside a writable folder", () => {
 			const plan = planBubblewrap(

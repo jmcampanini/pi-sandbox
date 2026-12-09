@@ -8,6 +8,9 @@ import { type Policy, resolvePolicy } from "./policy.ts";
 import { run } from "./run.ts";
 
 const engine = findEngine([process.cwd(), realpathSync(tmpdir())]);
+
+/** A path as one word of a shell command, whatever characters it holds. */
+const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 const noSandbox = "problem" in engine;
 
 it.runIf(process.env.SANDBOX_TESTS === "required")("finds a sandbox where the tests must run in one", () => {
@@ -66,7 +69,7 @@ describe.skipIf(noSandbox)("a launch", () => {
 
 	it("lets a program write where the policy says it may, and read but not write anywhere else", async () => {
 		const result = await sandboxed(
-			`echo made > made.txt && cat ${join(outside, "notes.txt")} && echo taken > ${join(outside, "taken.txt")}`,
+			`echo made > made.txt && cat ${quoted(join(outside, "notes.txt"))} && echo taken > ${quoted(join(outside, "taken.txt"))}`,
 			policy(),
 		);
 
@@ -84,10 +87,27 @@ describe.skipIf(noSandbox)("a launch", () => {
 	});
 
 	it("shows a program nothing of a path the policy denies", async () => {
-		const result = await sandboxed(`cat ${join(outside, "notes.txt")}`, policy({ deny: [outside] }));
+		const shown = await sandboxed(`cat ${quoted(join(outside, "notes.txt"))}`, policy());
+		const hidden = await sandboxed(`cat ${quoted(join(outside, "notes.txt"))}`, policy({ deny: [outside] }));
 
-		expect(result.exitCode).not.toBe(0);
-		expect(result.output).not.toContain("kept outside");
+		expect(shown).toEqual({ exitCode: 0, output: "kept outside\n" });
+		expect(hidden.exitCode).not.toBe(0);
+		expect(hidden.output).not.toContain("kept outside");
+	});
+
+	it("keeps its own /dev and /proc when the host protects the root folder", async () => {
+		const ownProc = !("problem" in engine) && engine.proc === "own";
+		const under = resolvePolicy({ network: false, protected: ["/"], paths: [] }, "sandbox", {
+			cwd: project,
+			home: homedir(),
+		});
+
+		const result = await sandboxed(
+			`echo discarded > /dev/null && echo wrote${ownProc ? " && cat /proc/1/comm" : ""}`,
+			under,
+		);
+
+		expect(result).toEqual({ exitCode: 0, output: ownProc ? "wrote\nbwrap\n" : "wrote\n" });
 	});
 
 	it("runs the file helper under the same policy as a command", async () => {

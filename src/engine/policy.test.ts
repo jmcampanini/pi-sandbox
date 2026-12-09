@@ -52,6 +52,14 @@ describe("resolvePolicy", () => {
 		expect(policy.paths).toEqual([...settings.paths, { path: join(home, ".npm"), mode: "write" }]);
 	});
 
+	it.each(["cache", "~/.npm"])("refuses a grant for %s, which nobody made absolute", (path) => {
+		expect(() => resolvePolicy(settings, { network: false, write: [path], read: [] }, { cwd, home })).toThrow(
+			new Error(
+				`The granted path ${path} is not absolute. Make a grant's paths absolute where the grant is accepted, with absolutePath.`,
+			),
+		);
+	});
+
 	it("never takes reach away: a read grant leaves a writable path writable", () => {
 		const access = { network: false, write: [], read: [cwd, join(cwd, "src")] };
 

@@ -1,5 +1,13 @@
 import { dirname } from "node:path";
-import { isInside, modeAt, type PathRule, type ProtectedPath, type Policy, shallowFirst } from "../policy.ts";
+import {
+	isInside,
+	isProtected,
+	modeAt,
+	type PathRule,
+	type ProtectedPath,
+	type Policy,
+	shallowFirst,
+} from "../policy.ts";
 
 export type PathKind = "folder" | "file" | "missing";
 
@@ -83,6 +91,7 @@ export function planBubblewrap(
 
 	/** Keeps a protected path read-only. A hidden one is left hidden, since binding it would bring its contents back. */
 	const protect = ({ path, placeholder, except }: ProtectedPath): void => {
+		if (OWN_MOUNTS.some((own) => own.path === path)) return;
 		if (kindOf(path) === "missing") {
 			const creatable = kindOf(dirname(path)) === "folder" && modeAt(policy.paths, dirname(path)) === "write";
 			if (placeholder !== "none" && creatable) {
@@ -97,8 +106,10 @@ export function planBubblewrap(
 		if (modeAt(policy.paths, path) === "deny") return;
 
 		args.push("--ro-bind", path, path);
+		for (const own of ownMounts) if (isInside(own.path, path)) args.push(own.flag, own.path);
 		if (except !== undefined) {
-			args.push(modeAt(policy.paths, except) === "write" ? "--bind-try" : "--ro-bind-try", except, except);
+			const writable = modeAt(policy.paths, except) === "write" && !isProtected(except, policy.readOnly);
+			args.push(writable ? "--bind-try" : "--ro-bind-try", except, except);
 		}
 	};
 

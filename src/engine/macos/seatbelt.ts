@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { type Policy, shallowFirst } from "../policy.ts";
+import { isInside, type Policy, shallowFirst } from "../policy.ts";
 
 /**
  * The Mach services every sandboxed command may look up: user and group names, group membership, file watching,
@@ -20,6 +20,9 @@ const NETWORK_SERVICES = [
 	"com.apple.SystemConfiguration.DNSConfiguration",
 	"com.apple.SystemConfiguration.configd",
 ];
+
+/** The devices a command writes to as a matter of course, such as /dev/null. No protected path takes them away. */
+const DEVICES = "/dev";
 
 /**
  * A `sandbox-exec` profile that gives a command the reach `policy` describes. Later rules win over earlier ones,
@@ -43,16 +46,20 @@ export function seatbeltProfile(policy: Policy): string {
 		"(deny appleevent-send)",
 		...(policy.network ? [] : ["(deny network*)"]),
 		"(deny file-write*)",
-		`(allow file-write* ${subpath("/dev")})`,
+		`(allow file-write* ${subpath(DEVICES)})`,
 		...rules.flatMap(({ path, mode }) => [
 			`(${mode === "deny" ? "deny" : "allow"} file-read* ${subpath(path)})`,
 			`(${mode === "write" ? "allow" : "deny"} file-write* ${subpath(path)})`,
 		]),
-		...policy.readOnly.map(({ path, except }) =>
-			except === undefined
-				? `(deny file-write* ${subpath(path)})`
-				: `(deny file-write* (require-all ${subpath(path)} (require-not ${subpath(except)})))`,
-		),
+		...policy.readOnly.flatMap(({ path, except }) => {
+			if (path === DEVICES) return [];
+			const left = [...(except === undefined ? [] : [except]), ...(isInside(DEVICES, path) ? [DEVICES] : [])];
+			return left.length === 0
+				? [`(deny file-write* ${subpath(path)})`]
+				: [
+						`(deny file-write* (require-all ${subpath(path)} ${left.map((out) => `(require-not ${subpath(out)})`).join(" ")}))`,
+					];
+		}),
 		...(held.length > 0
 			? [`(deny file-write-unlink ${held.map((path) => `(literal ${quote(path)})`).join(" ")})`]
 			: []),

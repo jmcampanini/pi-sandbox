@@ -82,6 +82,22 @@ describe("seatbeltProfile", () => {
 		expect(profile.split("\n").at(-1)).toBe('(deny file-write-unlink (literal "/repo/third-party") (literal "/repo"))');
 	});
 
+	it("leaves /dev writable when it is protected, or a folder above it is", () => {
+		const profile = seatbeltProfile({
+			network: true,
+			paths: [],
+			readOnly: [
+				{ path: "/", placeholder: "none" },
+				{ path: "/dev", placeholder: "none" },
+			],
+		});
+
+		expect(profile.split("\n").slice(-2)).toEqual([
+			'(allow file-write* (subpath "/dev"))',
+			'(deny file-write* (require-all (subpath "/") (require-not (subpath "/dev"))))',
+		]);
+	});
+
 	it("leaves a protected folder's exception out of the denial, without allowing anything there", () => {
 		const profile = seatbeltProfile({
 			network: true,
