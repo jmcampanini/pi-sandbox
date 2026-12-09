@@ -5,7 +5,12 @@
   "type": "module",
   "description": "An operating system sandbox for coding agents, with a review pipeline for requests that need more access.",
   "exports": {
-    "./engine": "./src/engine/index.ts"
+    "./engine": "./src/engine/index.ts",
+    "./pipeline": "./src/pipeline/index.ts",
+    "./model-reviewer": "./src/model-reviewer/index.ts"
+  },
+  "dependencies": {
+    "unbash": "6.0.5"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

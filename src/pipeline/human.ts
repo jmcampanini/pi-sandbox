@@ -1,0 +1,118 @@
+import { type Access, describeAccess } from "../engine/access.ts";
+import { patchBody } from "./patch.ts";
+import {
+	accessAsked,
+	type Answer,
+	type Ask,
+	noteOf,
+	type Outcome,
+	type Question,
+	type Request,
+	type Step,
+} from "./review.ts";
+import type { StageType } from "./stage-types.ts";
+
+/** The most of one piece of text a question holds. */
+export interface TextLimit {
+	lines: number;
+	chars: number;
+}
+
+/**
+ * How much of a request a question holds, for a host whose screen must keep the question and its choices in view.
+ * `notes` is how many notes from earlier stages it lists.
+ */
+export interface QuestionLimits {
+	subject: TextLimit;
+	reason: TextLimit;
+	note: TextLimit;
+	notes: number;
+}
+
+/** What the human stage needs from the host for one tool call. With no limits, a question holds everything whole. */
+export interface HumanCall {
+	questionLimits?: QuestionLimits | undefined;
+}
+
+export const APPROVE = "approve";
+export const DENY = "deny";
+
+/** Asks a person to approve or deny, showing what earlier stages left. Passes when nobody could be asked. */
+export function reviewWithHuman(
+	request: Request,
+	steps: readonly Step[],
+	answer: Answer | undefined,
+	limits?: QuestionLimits,
+): Outcome | Ask {
+	const access = accessAsked(request);
+	if (answer === undefined) return { outcome: "ask", question: questionAbout(request, access, steps, limits) };
+	if ("unanswered" in answer) {
+		return answer.unanswered === "nobody"
+			? { outcome: "pass", reason: "Nobody could be asked." }
+			: { outcome: "deny", reason: "The user dismissed the question." };
+	}
+	if (answer.choice === APPROVE) return { outcome: "approve", access, reason: "approved by user" };
+	return { outcome: "deny", reason: answer.text?.trim() || "The user denied the request without a note." };
+}
+
+export const humanStage: StageType<null, HumanCall> = {
+	type: "human",
+	fields: [],
+	read: () => null,
+	build: (_settings, call) => (request, steps, answer) => reviewWithHuman(request, steps, answer, call.questionLimits),
+};
+
+function questionAbout(
+	request: Request,
+	access: Access,
+	steps: readonly Step[],
+	limits: QuestionLimits | undefined,
+): Question {
+	const notes = steps.flatMap((step) => noteOf(step) ?? []);
+	const shown = notes.slice(0, limits?.notes);
+	const hiddenNotes = notes.length - shown.length;
+	const reason = request.tool === "bash" ? request.escalation?.reason : undefined;
+
+	return {
+		prompt: asked(request, access).join("\n"),
+		detail: [
+			clip(request.tool === "bash" ? request.command : patchBody(request.patch), limits?.subject),
+			...(reason === undefined ? [] : ["", `Reason: ${clip(reason, limits?.reason)}`]),
+			...shown.map((note) => clip(note, limits?.note)),
+			...(hiddenNotes > 0 ? [`… ${hiddenNotes} more notes from earlier stages not shown here`] : []),
+		].join("\n"),
+		choices: [
+			{ id: APPROVE, label: "Approve" },
+			{ id: DENY, label: "Deny" },
+		],
+		note: { prompt: "Tell the model why (optional)", with: [DENY] },
+	};
+}
+
+/** What is asked, on one line, or with each thing on a line of its own when there are several to read through. */
+function asked(request: Request, access: Access): string[] {
+	if (request.tool !== "bash") return [`Let ${request.tool} change this file with ${describeAccess(access)}?`];
+
+	const extras =
+		typeof access === "string"
+			? []
+			: [
+					...(access.network ? ["network"] : []),
+					...access.write.map((path) => `write ${path}`),
+					...access.read.map((path) => `read ${path}`),
+				];
+	if (extras.length < 2) return [`Run this command with ${describeAccess(access)}?`];
+	return ["Run this command with the sandbox plus all of this?", ...extras.map((extra) => `  ${extra}`)];
+}
+
+/** Cuts text to a limit and says how much it left out. */
+function clip(text: string, limit: TextLimit | undefined): string {
+	if (limit === undefined) return text;
+	const lines = text.split("\n");
+	const kept = lines.slice(0, limit.lines).join("\n").slice(0, limit.chars);
+	if (kept.length === text.length) return text;
+
+	const hiddenLines = lines.length - kept.split("\n").length;
+	const hidden = hiddenLines > 0 ? `${hiddenLines} more lines` : `${text.length - kept.length} more characters`;
+	return `${kept}\n… ${hidden} not shown here`;
+}
