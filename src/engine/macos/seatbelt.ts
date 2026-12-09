@@ -21,7 +21,10 @@ const NETWORK_SERVICES = [
 	"com.apple.SystemConfiguration.configd",
 ];
 
-/** The devices a command writes to as a matter of course, such as /dev/null. No protected path takes them away. */
+/**
+ * The devices a command writes to as a matter of course, such as /dev/null. A rule or a protection for a folder
+ * above them leaves them as they are, and only one that names them changes them.
+ */
 const DEVICES = "/dev";
 
 /**
@@ -32,6 +35,14 @@ const DEVICES = "/dev";
  */
 export function seatbeltProfile(policy: Policy): string {
 	const subpath = (path: string): string => `(subpath ${quote(path)})`;
+	const denyWrite = (path: string, except?: string): string => {
+		const left = [
+			...(except === undefined ? [] : [except]),
+			...(path !== DEVICES && isInside(DEVICES, path) ? [DEVICES] : []),
+		];
+		if (left.length === 0) return `(deny file-write* ${subpath(path)})`;
+		return `(deny file-write* (require-all ${subpath(path)} ${left.map((out) => `(require-not ${subpath(out)})`).join(" ")}))`;
+	};
 
 	const services = policy.network ? [...SERVICES, ...NETWORK_SERVICES] : SERVICES;
 	const rules = shallowFirst(policy.paths);
@@ -49,17 +60,9 @@ export function seatbeltProfile(policy: Policy): string {
 		`(allow file-write* ${subpath(DEVICES)})`,
 		...rules.flatMap(({ path, mode }) => [
 			`(${mode === "deny" ? "deny" : "allow"} file-read* ${subpath(path)})`,
-			`(${mode === "write" ? "allow" : "deny"} file-write* ${subpath(path)})`,
+			mode === "write" ? `(allow file-write* ${subpath(path)})` : denyWrite(path),
 		]),
-		...policy.readOnly.flatMap(({ path, except }) => {
-			if (path === DEVICES) return [];
-			const left = [...(except === undefined ? [] : [except]), ...(isInside(DEVICES, path) ? [DEVICES] : [])];
-			return left.length === 0
-				? [`(deny file-write* ${subpath(path)})`]
-				: [
-						`(deny file-write* (require-all ${subpath(path)} ${left.map((out) => `(require-not ${subpath(out)})`).join(" ")}))`,
-					];
-		}),
+		...policy.readOnly.map(({ path, except }) => denyWrite(path, except)),
 		...(held.length > 0
 			? [`(deny file-write-unlink ${held.map((path) => `(literal ${quote(path)})`).join(" ")})`]
 			: []),

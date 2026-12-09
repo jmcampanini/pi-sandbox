@@ -95,9 +95,12 @@ describe.skipIf(noSandbox)("a launch", () => {
 		expect(hidden.output).not.toContain("kept outside");
 	});
 
-	it("keeps its own /dev and /proc when the host protects the root folder", async () => {
+	it.each([
+		["with nothing granted", "sandbox" as const],
+		["with the root folder granted for writing", { network: false, write: ["/"], read: [] }],
+	])("keeps its own /dev and /proc when the host protects the root folder, %s", async (_name, access) => {
 		const ownProc = !("problem" in engine) && engine.proc === "own";
-		const under = resolvePolicy({ network: false, protected: ["/"], paths: [] }, "sandbox", {
+		const under = resolvePolicy({ network: false, protected: ["/"], paths: [] }, access, {
 			cwd: project,
 			home: homedir(),
 		});

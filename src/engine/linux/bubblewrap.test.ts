@@ -236,6 +236,37 @@ describe("planBubblewrap", () => {
 		expect(plan.args).toEqual([...BASE, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
 	});
 
+	it("brings no host folder into the sandbox's own /dev or /proc to protect it", () => {
+		const known = kinds({ "/dev/shm": "folder", "/proc/sys": "folder" });
+		const readOnly = [
+			{ path: "/dev/shm", placeholder: "none" as const },
+			{ path: "/proc/sys", placeholder: "none" as const },
+		];
+
+		expect(planBubblewrap({ ...POLICY, readOnly }, known).args).toEqual(BASE);
+	});
+
+	it("protects a path inside a host folder that a rule brought into the sandbox's own /dev", () => {
+		const plan = planBubblewrap(
+			{
+				...POLICY,
+				paths: [{ path: "/dev/shm", mode: "write" }],
+				readOnly: [{ path: "/dev/shm/keys", placeholder: "none" }],
+			},
+			kinds({ "/dev/shm": "folder", "/dev/shm/keys": "folder" }),
+		);
+
+		expect(plan.args).toEqual([
+			...BASE,
+			"--bind-try",
+			"/dev/shm",
+			"/dev/shm",
+			"--ro-bind",
+			"/dev/shm/keys",
+			"/dev/shm/keys",
+		]);
+	});
+
 	it("keeps the host's /proc, read-only, when it cannot mount its own, under a rule that reads a folder above it", () => {
 		const plan = planBubblewrap({ ...POLICY, paths: [{ path: "/", mode: "read" }] }, kinds({}), "inherited");
 

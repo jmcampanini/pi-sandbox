@@ -89,9 +89,26 @@ export function planBubblewrap(
 		for (const own of ownMounts) if (isInside(own.path, path)) args.push(own.flag, own.path);
 	};
 
-	/** Keeps a protected path read-only. A hidden one is left hidden, since binding it would bring its contents back. */
+	/** Whether `path` is in the sandbox's own /dev or /proc, where no rule brought a folder of the host's in. */
+	const sandboxOwn = (path: string): boolean =>
+		ownMounts.some(
+			(own) =>
+				isInside(path, own.path) &&
+				!policy.paths.some(
+					(rule) =>
+						rule.mode !== "deny" &&
+						rule.path !== own.path &&
+						isInside(rule.path, own.path) &&
+						isInside(path, rule.path),
+				),
+		);
+
+	/**
+	 * Keeps a protected path read-only. A hidden one is left hidden, since binding it would bring its contents back,
+	 * and so is one of the sandbox's own, since binding it would bring the host's in.
+	 */
 	const protect = ({ path, placeholder, except }: ProtectedPath): void => {
-		if (OWN_MOUNTS.some((own) => own.path === path)) return;
+		if (OWN_MOUNTS.some((own) => own.path === path) || sandboxOwn(path)) return;
 		if (kindOf(path) === "missing") {
 			const creatable = kindOf(dirname(path)) === "folder" && modeAt(policy.paths, dirname(path)) === "write";
 			if (placeholder !== "none" && creatable) {

@@ -26,4 +26,5 @@ A path no rule covers can be read and not changed. When rules are nested, the de
 - On Linux a rule for a missing path is skipped until the path exists. On macOS the rule applies regardless.
 - On Linux a background process a program leaves running is stopped when the program returns.
 - macOS confinement is weaker than Linux, since Seatbelt allows whatever its profile has no rule for. The profile closes the clipboard, the keychain, `open`, and `osascript` scripts that control other apps.
+- On macOS a program can write to every device under `/dev` that your user can, since macOS has no `/dev` to give the sandbox for its own. A rule or a protected folder changes that only when it names `/dev` or a path inside it.
 - Every program inherits the environment of the process that starts it, so a secret held in a variable stays readable.
