@@ -159,11 +159,14 @@ describe("resolvePolicy", () => {
 		},
 	);
 
-	it("adds no rule for a write grant that a protection leaves with the reading the path already has", () => {
+	it("keeps a rule for a write grant on a protected path, as a read rule, so that a sandbox still brings the path in", () => {
 		const kept = { ...settings, protected: [join(home, "kept")] };
 		const access = { network: false, write: [join(home, "kept/notes")], read: [] };
 
-		expect(resolvePolicy(kept, access, { cwd, home }).paths).toEqual(settings.paths);
+		expect(resolvePolicy(kept, access, { cwd, home }).paths).toEqual([
+			...settings.paths,
+			{ path: join(home, "kept/notes"), mode: "read" },
+		]);
 	});
 
 	it("makes a write rule inside a protected path read-only, so it can open a hidden one and no more", () => {

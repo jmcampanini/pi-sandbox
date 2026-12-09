@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { isInside, type Policy, shallowFirst } from "../policy.ts";
+import { isInside, isProtected, type Policy, shallowFirst } from "../policy.ts";
 
 /**
  * The Mach services every sandboxed command may look up: user and group names, group membership, file watching,
@@ -23,7 +23,8 @@ const NETWORK_SERVICES = [
 
 /**
  * The devices a command writes to as a matter of course, such as /dev/null. A protection for a folder above them
- * leaves them as they are, so that a host can protect the root folder and still run a shell.
+ * leaves them as they are, so that a host can protect the root folder and still run a shell. So does a rule for
+ * that folder once it is protected, since a write grant there becomes such a rule.
  */
 const DEVICES = "/dev";
 
@@ -35,14 +36,11 @@ const DEVICES = "/dev";
  */
 export function seatbeltProfile(policy: Policy): string {
 	const subpath = (path: string): string => `(subpath ${quote(path)})`;
-	const protect = ({ path, except }: { path: string; except?: string }): string => {
-		const left = [
-			...(except === undefined ? [] : [except]),
-			...(path !== DEVICES && isInside(DEVICES, path) ? [DEVICES] : []),
-		];
-		if (left.length === 0) return `(deny file-write* ${subpath(path)})`;
-		return `(deny file-write* (require-all ${subpath(path)} ${left.map((out) => `(require-not ${subpath(out)})`).join(" ")}))`;
-	};
+	const aboveDevices = (path: string): boolean => path !== DEVICES && isInside(DEVICES, path);
+	const denyWrite = (path: string, left: readonly string[]): string =>
+		left.length === 0
+			? `(deny file-write* ${subpath(path)})`
+			: `(deny file-write* (require-all ${subpath(path)} ${left.map((out) => `(require-not ${subpath(out)})`).join(" ")}))`;
 
 	const services = policy.network ? [...SERVICES, ...NETWORK_SERVICES] : SERVICES;
 	const rules = shallowFirst(policy.paths);
@@ -60,9 +58,13 @@ export function seatbeltProfile(policy: Policy): string {
 		`(allow file-write* ${subpath(DEVICES)})`,
 		...rules.flatMap(({ path, mode }) => [
 			`(${mode === "deny" ? "deny" : "allow"} file-read* ${subpath(path)})`,
-			`(${mode === "write" ? "allow" : "deny"} file-write* ${subpath(path)})`,
+			mode === "write"
+				? `(allow file-write* ${subpath(path)})`
+				: denyWrite(path, aboveDevices(path) && isProtected(path, policy.readOnly) ? [DEVICES] : []),
 		]),
-		...policy.readOnly.map(protect),
+		...policy.readOnly.map(({ path, except }) =>
+			denyWrite(path, [...(except === undefined ? [] : [except]), ...(aboveDevices(path) ? [DEVICES] : [])]),
+		),
 		...(held.length > 0
 			? [`(deny file-write-unlink ${held.map((path) => `(literal ${quote(path)})`).join(" ")})`]
 			: []),

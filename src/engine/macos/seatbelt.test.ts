@@ -83,7 +83,7 @@ describe("seatbeltProfile", () => {
 		expect(profile.split("\n").at(-1)).toBe('(deny file-write-unlink (literal "/repo/third-party") (literal "/repo"))');
 	});
 
-	it("leaves the writes to /dev alone under a protection for a folder above it, and denies them under a rule for one", () => {
+	it("leaves the writes to /dev alone under a protection for a folder above it, and denies them under a rule alone", () => {
 		const above = (policy: { paths: Policy["paths"]; readOnly: Policy["readOnly"] }) =>
 			seatbeltProfile({ network: true, ...policy })
 				.split("\n")
@@ -98,6 +98,12 @@ describe("seatbeltProfile", () => {
 			"(deny file-write*)",
 			'(allow file-write* (subpath "/dev"))',
 			'(deny file-write* (subpath "/"))',
+		]);
+		expect(above({ paths: [{ path: "/", mode: "read" }], readOnly: [{ path: "/", placeholder: "none" }] })).toEqual([
+			"(deny file-write*)",
+			'(allow file-write* (subpath "/dev"))',
+			'(deny file-write* (require-all (subpath "/") (require-not (subpath "/dev"))))',
+			'(deny file-write* (require-all (subpath "/") (require-not (subpath "/dev"))))',
 		]);
 	});
 

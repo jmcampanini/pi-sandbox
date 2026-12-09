@@ -90,8 +90,7 @@ export function resolvePolicy(base: PolicyBase, access: "sandbox" | SpecificAcce
 	for (const rule of base.paths) modes.set(rule.path, rule.mode);
 	for (const mode of ["write", "read"] as const) {
 		for (const path of granted[mode]) {
-			const reach = mode === "write" && isProtected(path, readOnly) ? "read" : mode;
-			if (REACH[reach] > REACH[modeAt(rulesOf(modes), path)]) modes.set(path, mode);
+			if (REACH[mode] > REACH[modeAt(rulesOf(modes), path)]) modes.set(path, mode);
 		}
 	}
 
