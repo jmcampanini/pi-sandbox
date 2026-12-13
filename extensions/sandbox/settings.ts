@@ -16,7 +16,8 @@ import { array, boolean, object, optional, string, strings } from "./values.ts";
 
 type StageSettings = Pick<Stage, "id" | "onError" | "advisory"> &
 	({ type: "sandbox" | "human" } | ({ type: "model" } & ModelSettings) | { type: "rules"; rules: Rule[] });
-export type PathReader = (written: string, at: string) => PathEntry["target"];
+/** Resolves a path the user wrote in the setting `at`, which must not lead through a link a command could replace. */
+export type PathReader = (path: string, at: string) => PathEntry["target"];
 
 function readStages(raw: unknown, path: PathReader): StageSettings[] {
 	const ids = new Set<string>();
@@ -115,9 +116,6 @@ function defaultPaths(): Record<string, PathMode> {
 /** Pins a path as written, unless it names a variable that is not set. */
 type Pin = (path: string) => PinnedPath | { unset: string };
 
-/** Resolves a path the user wrote in the setting `at`, which must not lead through a link a command could replace. */
-type Written = (path: string, at: string) => PathEntry["target"];
-
 /** `path` with each `$NAME` and `${NAME}` replaced from `env`, or the first variable it names that is not set or is empty. */
 function expandVariables(path: string, env: NodeJS.ProcessEnv): PathEntry["target"] {
 	let unset: string | undefined;
@@ -151,7 +149,7 @@ export function readSettings(raw: unknown, where: Place, options: ReadOptions = 
 		pins.push(pinned);
 		return pinned;
 	};
-	const written: Written = (path, at) => {
+	const written: PathReader = (path, at) => {
 		const pinned = pin(path);
 		if ("unset" in pinned) return pinned;
 		const link = replaceableLink(pinned.spelled);
@@ -182,7 +180,7 @@ export function readSettings(raw: unknown, where: Place, options: ReadOptions = 
 	};
 }
 
-function readPaths(raw: unknown, pin: Pin, written: Written): PathEntry[] {
+function readPaths(raw: unknown, pin: Pin, written: PathReader): PathEntry[] {
 	const own: PathEntry[] = [];
 	const spelled = new Map<string, PathEntry>();
 	for (const [i, value] of (optional(raw, "sandbox.paths", array) ?? []).entries()) {

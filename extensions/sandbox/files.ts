@@ -202,6 +202,7 @@ function changeOperations(
 	let found: Promise<string> | undefined;
 	const fileAt = (path: string): Promise<string> => (found ??= resolveFile(path));
 
+	let read: Buffer | undefined;
 	const writeFile = async (file: string, content: string) => {
 		const exclusive = read === undefined && !existsSync(file);
 		const diff =
@@ -230,7 +231,6 @@ function changeOperations(
 		});
 		if (exitCode !== 0) throw failure(output.toString("utf8"));
 	};
-	let read: Buffer | undefined;
 	return {
 		access: async (path) => {
 			await inSandbox("access-read", await fileAt(path));

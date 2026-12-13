@@ -1,4 +1,4 @@
-import { type Access, describeAccess } from "../engine/access.ts";
+import { describeAccess } from "../engine/access.ts";
 import { patchBody } from "./patch.ts";
 import {
 	stage,
@@ -45,14 +45,13 @@ export function reviewWithHuman(
 	answer: Answer | undefined,
 	limits?: QuestionLimits,
 ): Outcome | Ask {
-	const access = request.access;
-	if (answer === undefined) return { outcome: "ask", question: questionAbout(request, access, steps, limits) };
+	if (answer === undefined) return { outcome: "ask", question: questionAbout(request, steps, limits) };
 	if ("unanswered" in answer) {
 		return answer.unanswered === "nobody"
 			? { outcome: "pass", reason: "Nobody could be asked." }
 			: { outcome: "deny", reason: "The user dismissed the question." };
 	}
-	if (answer.choice === APPROVE) return { outcome: "approve", access, reason: "approved by user" };
+	if (answer.choice === APPROVE) return { outcome: "approve", access: request.access, reason: "approved by user" };
 	return { outcome: "deny", reason: answer.text?.trim() || "The user denied the request without a note." };
 }
 
@@ -62,19 +61,14 @@ export function human(options: StageOptions & HumanCall = {}): Stage {
 	);
 }
 
-function questionAbout(
-	request: ReviewRequest,
-	access: Access,
-	steps: readonly Step[],
-	limits: QuestionLimits | undefined,
-): Question {
+function questionAbout(request: ReviewRequest, steps: readonly Step[], limits: QuestionLimits | undefined): Question {
 	const notes = steps.flatMap((step) => noteOf(step) ?? []);
 	const shown = notes.slice(0, limits?.notes);
 	const hiddenNotes = notes.length - shown.length;
 	const reason = request.reason;
 
 	return {
-		prompt: asked(request, access).join("\n"),
+		prompt: asked(request).join("\n"),
 		detail: [
 			clip(subject(request), limits?.subject),
 			...(reason === undefined ? [] : ["", `Reason: ${clip(reason, limits?.reason)}`]),
@@ -90,7 +84,8 @@ function questionAbout(
 }
 
 /** What is asked, on one line, or with each thing on a line of its own when there are several to read through. */
-function asked(request: ReviewRequest, access: Access): string[] {
+function asked(request: ReviewRequest): string[] {
+	const { access } = request;
 	if (request.action.kind === "read") return ["Read this file in the default sandbox?"];
 	if (request.action.kind === "write") return [`Write this file with ${describeAccess(access)}?`];
 
