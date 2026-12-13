@@ -19,7 +19,7 @@
     ]
   },
   "dependencies": {
-    "unbash": "6.0.5"
+    "unbash": "6.0.6"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
@@ -36,13 +36,13 @@
     "@earendil-works/pi-durable": "1.8.0",
     "@earendil-works/pi-schema": "1.8.0",
     "@earendil-works/pi-tui": "1.8.0",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0",
     "oxlint-tsgolint": "7.0.2009",
-    "typebox": "1.4.8",
+    "typebox": "1.4.9",
     "typescript": "7.0.2",
-    "vite": "8.4.1",
+    "vite": "8.4.2",
     "vitest": "5.1.2"
   }
 }
