@@ -9,7 +9,7 @@ lockfile_platforms = ["linux-x64", "macos-arm64"]
 # package-lock.json locks tsc, vitest, oxlint, oxlint-tsgolint, and oxfmt, so they have no pin here.
 [tools]
 jactionlint = { version = "2.7.1", workflow = "release.yaml" }
-node = "26.14.0"
+node = "26.15.0"
 "npm:markdownlint-cli2" = "0.24.2"
 
 [env]
