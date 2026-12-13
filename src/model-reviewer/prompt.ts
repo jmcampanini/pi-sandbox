@@ -1,6 +1,6 @@
 import { clipMiddle, type EvidenceEntry, showEvidence, tokens } from "./evidence.ts";
 import { policy, type TrustedFile } from "./policy.ts";
-import type { Request, Step } from "../pipeline/review.ts";
+import { actionName, type Request, type Step } from "../pipeline/review.ts";
 
 /** One request to the reviewing model. `parts` are the pieces of a single user message, in order. */
 export interface ReviewPrompt {
@@ -26,7 +26,8 @@ export function reviewPrompt(input: {
 	request: Request;
 }): ReviewPrompt {
 	const { request } = input;
-	const [name, text] = request.tool === "bash" ? ["command", request.command] : ["change", request.patch];
+	const name = actionName(request);
+	const text = request.tool === "bash" ? request.command : request.tool === "read" ? request.path : request.patch;
 	if (tokens(text) > ACTION_TOKENS) {
 		throw new Error(
 			`the ${name} is ${Buffer.byteLength(text)} bytes, more than a reviewer reads in one piece (${ACTION_TOKENS * 4} bytes)`,
@@ -83,7 +84,15 @@ function plannedAction(request: Request): string {
 					cwd: request.cwd,
 					tool: "bash",
 				}
-			: { access: request.access, tool: "apply_patch", cwd: request.cwd, files: [request.path], patch: request.patch };
+			: request.tool === "read"
+				? { access: request.access, tool: "read", cwd: request.cwd, path: request.path }
+				: {
+						access: request.access,
+						tool: "apply_patch",
+						cwd: request.cwd,
+						files: [request.path],
+						patch: request.patch,
+					};
 	return [
 		"The coding agent has requested the following action:",
 		">>> APPROVAL REQUEST START",

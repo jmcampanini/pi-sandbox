@@ -1,4 +1,5 @@
 export {
+	approvedChangeAccess,
 	approvedLaunch,
 	bashRequest,
 	changeRequest,
@@ -10,6 +11,7 @@ export {
 	type OpenOptions,
 	openSandbox,
 	policyFor,
+	readRequest,
 	Refused,
 	type Sandbox,
 	type Session,

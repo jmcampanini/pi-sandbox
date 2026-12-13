@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { isRecord } from "../engine/access.ts";
-import { accessAsked, type Outcome, type Request, type Step } from "../pipeline/review.ts";
+import { accessAsked, actionName, type Outcome, type Request, type Step } from "../pipeline/review.ts";
 import type { StageType } from "../pipeline/stage-types.ts";
 import { optional, strings } from "../pipeline/values.ts";
 import type { EvidenceEntry } from "./evidence.ts";
@@ -73,9 +73,7 @@ export async function reviewWithModel(
 		request,
 	});
 
-	host.progress(
-		`Waiting for ${stage.model.provider}/${stage.model.id} to review this ${request.tool === "bash" ? "command" : "change"}.`,
-	);
+	host.progress(`Waiting for ${stage.model.provider}/${stage.model.id} to review this ${actionName(request)}.`);
 	const verdict = await askForVerdict(ask, prompt, host.cancelled);
 
 	const refused = refusedByPolicy(verdict);

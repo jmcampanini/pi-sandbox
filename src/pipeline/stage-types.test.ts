@@ -2,21 +2,21 @@ import { describe, expect, it } from "vitest";
 import { ESCALATED, PLAIN } from "./fixtures.ts";
 import { humanStage } from "./human.ts";
 import { rulesStage } from "./rules.ts";
-import { sandboxByDefaultStage } from "./sandbox-by-default.ts";
+import { sandboxStage } from "./sandbox.ts";
 import { buildStages, type ReadContext, readStages, type StageType } from "./stage-types.ts";
 import { string } from "./values.ts";
 
-const TYPES = [sandboxByDefaultStage, rulesStage, humanStage];
+const TYPES = [sandboxStage, rulesStage, humanStage];
 const CONTEXT: ReadContext = { at: "sandbox.stages", path: (written) => ({ path: `/resolved/${written}` }) };
 
 describe("readStages", () => {
 	it("gives a stage its type as its id when it names none, and the defaults for what it leaves out", () => {
-		expect(
-			readStages([{ type: "sandbox-by-default" }, { id: "ask-me", type: "human", onError: "pass" }], TYPES, CONTEXT),
-		).toEqual([
-			{ id: "sandbox-by-default", type: "sandbox-by-default", onError: "deny", advisory: false, own: null },
-			{ id: "ask-me", type: "human", onError: "pass", advisory: false, own: null },
-		]);
+		expect(readStages([{ type: "sandbox" }, { id: "ask-me", type: "human", onError: "pass" }], TYPES, CONTEXT)).toEqual(
+			[
+				{ id: "sandbox", type: "sandbox", onError: "deny", advisory: false, own: null },
+				{ id: "ask-me", type: "human", onError: "pass", advisory: false, own: null },
+			],
+		);
 	});
 
 	it("has a rules stage resolve the paths its rules grant", () => {
@@ -37,7 +37,7 @@ describe("readStages", () => {
 			[{ type: "human" }, { type: "human" }],
 			'sandbox.stages has two stages with the id "human"; give one of them an id of its own',
 		],
-		[[{ type: "slack" }], 'sandbox.stages[0].type must be "sandbox-by-default", "rules", or "human"'],
+		[[{ type: "slack" }], 'sandbox.stages[0].type must be "sandbox", "rules", or "human"'],
 		[[{ type: "human", rules: [] }], 'sandbox.stages[0].rules belongs only on a "rules" stage'],
 		[[{ type: "human", contextOnly: true }], "sandbox.stages[0].contextOnly is now called advisory; rename it"],
 		[
@@ -60,7 +60,7 @@ describe("buildStages", () => {
 			readStages(
 				[
 					{ id: "deny-force", type: "rules", rules: [{ words: ["git", "push", "--force"], outcome: "deny" }] },
-					{ type: "sandbox-by-default" },
+					{ type: "sandbox" },
 				],
 				TYPES,
 				CONTEXT,
@@ -71,7 +71,7 @@ describe("buildStages", () => {
 
 		expect(stages.map(({ id, onError, advisory }) => ({ id, onError, advisory }))).toEqual([
 			{ id: "deny-force", onError: "deny", advisory: false },
-			{ id: "sandbox-by-default", onError: "deny", advisory: false },
+			{ id: "sandbox", onError: "deny", advisory: false },
 		]);
 		expect(await stages[0]?.review({ ...PLAIN, command: "git push --force" }, [])).toMatchObject({ outcome: "deny" });
 		expect(await stages[1]?.review(PLAIN, [])).toMatchObject({ outcome: "approve", access: "sandbox" });

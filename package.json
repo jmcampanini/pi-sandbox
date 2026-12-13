@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "An operating system sandbox for coding agents, with a review pipeline for requests that need more access.",
+  "description": "An operating system sandbox for coding agents, with a review pipeline for tool calls.",
   "keywords": [
     "pi-package"
   ],

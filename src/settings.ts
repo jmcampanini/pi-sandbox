@@ -11,7 +11,7 @@ import { modelStage, type ReviewerHost } from "./model-reviewer/model.ts";
 import { type HumanCall, humanStage } from "./pipeline/human.ts";
 import type { Stage } from "./pipeline/review.ts";
 import { rulesStage } from "./pipeline/rules.ts";
-import { sandboxByDefaultStage } from "./pipeline/sandbox-by-default.ts";
+import { sandboxStage } from "./pipeline/sandbox.ts";
 import { type AnyStageType, buildStages, readStages, type StageSettings } from "./pipeline/stage-types.ts";
 import { boolean, object, optional } from "./pipeline/values.ts";
 
@@ -19,12 +19,7 @@ import { boolean, object, optional } from "./pipeline/values.ts";
 export type BuiltInCall = ReviewerHost & HumanCall;
 
 /** The stage types every host has. A host adds its own after these. */
-export const STAGE_TYPES: readonly AnyStageType<BuiltInCall>[] = [
-	rulesStage,
-	sandboxByDefaultStage,
-	humanStage,
-	modelStage,
-];
+export const STAGE_TYPES: readonly AnyStageType<BuiltInCall>[] = [rulesStage, sandboxStage, humanStage, modelStage];
 
 export interface Settings {
 	/** Whether a sandboxed command reaches the network without asking. */
@@ -49,7 +44,7 @@ export interface PathEntry {
 }
 
 /** The pipeline a host gets when its settings name none. */
-const DEFAULT_STAGES = [{ type: "sandbox-by-default" }, { type: "human" }];
+const DEFAULT_STAGES = [{ type: "sandbox" }, { type: "human" }];
 
 /** The paths a sandbox has rules for before the user adds any, as the settings would spell them. */
 function defaultPaths(): Record<string, PathMode> {

@@ -33,6 +33,7 @@ import {
 	type Settings,
 } from "../../src/index.ts";
 import {
+	accessAsked,
 	type Answer,
 	buildStages,
 	humanStage,
@@ -63,7 +64,7 @@ const countedStage: StageType<{ name: string; approves: boolean }> = {
 			return approves
 				? {
 						outcome: "approve",
-						access: request.tool === "bash" ? (request.escalation?.access ?? "sandbox") : "full",
+						access: accessAsked(request),
 						reason: `${name} approved`,
 					}
 				: { outcome: "pass" };

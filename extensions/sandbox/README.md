@@ -1,6 +1,6 @@
 # sandbox
 
-Runs the commands the model sends to `bash`, and the file access of its `read`, `write`, and `edit` tools, inside an operating system sandbox by default. Review stages decide each request for more access, and can deny it, grant specific access, or let the call run with no sandbox. Linux uses [Bubblewrap](https://github.com/containers/bubblewrap) and macOS uses Seatbelt (`sandbox-exec`).
+Runs the model's `bash`, `read`, `write`, and `edit` tools inside an operating system sandbox by default. All four use the same review pipeline. Linux uses [Bubblewrap](https://github.com/containers/bubblewrap) and macOS uses Seatbelt (`sandbox-exec`).
 
 The extension replaces Pi's `bash`, `read`, `write`, and `edit` tools. The commands you type with `!` run outside the sandbox, as before.
 
@@ -41,9 +41,9 @@ When the sandbox blocks a command, the model can send it again with an `escalati
 
 `read`, `write`, and `edit` open files inside the same sandbox, under the same path rules. They take no `escalation`, because each call names the one file it needs.
 
-- `read` opens any file a sandboxed command can read.
-- `write` and `edit` change a file in a writable path without asking anyone.
-- A `write` or `edit` anywhere else is reviewed first, for that one file. With the default stages you see the change and approve or deny it. An `edit` is matched against the file before the review, so nobody is asked about one that cannot be made. If the file changes while the edit is reviewed, nothing is written, and the model is told to read it and send the edit again. If it goes, the write fails because the file is not there.
+- With the default stages, `read` opens a readable file automatically. The stages see the path before the tool reads the contents.
+- The same stages automatically approve `write` and `edit` in writable paths. When a change needs more access, you see the patch and can approve or deny it.
+- Pi matches an edit before review. If the file changes during review, the tool stops and asks the model to read it again. Before writing, the extension rechecks that the approval covers the access the file now needs.
 
 ```text
 Let edit change this file with the sandbox plus write /home/me/app/vendor/retry.js?
@@ -78,7 +78,7 @@ Settings go under a `sandbox` key in `~/.pi/agent/settings.json` or a project's 
     "network": false,
     "paths": {},
     "stages": [
-      { "id": "sandbox-by-default", "type": "sandbox-by-default" },
+      { "id": "sandbox", "type": "sandbox" },
       { "id": "human", "type": "human" }
     ]
   }
@@ -117,19 +117,25 @@ Each entry gives a file or folder one of three values.
 
 A request passes through the stages in order. Each stage approves it with some access, denies it with a reason for the model, or passes it on. A request no stage decides is denied.
 
+The extension starts one review per valid tool call. Internal operations such as reading a file to match an edit do not start separate reviews. Hidden paths are refused before a file call reaches any stage. To hide a file from sandboxed commands as well, use a `deny` path rule. A veto on the `read` tool alone cannot prevent a shell command from reading the file.
+
+The stage formerly called `sandbox-by-default` is now `sandbox`. Existing settings using the old spelling still load. A stage before `sandbox` can now review ordinary file calls. Without a `sandbox` stage, the other stages decide those calls too.
+
 | Type | What it does |
 |---|---|
-| `sandbox-by-default` | Approves a command with no escalation, to run in the default sandbox. Passes an escalation or a file change on. |
-| `rules` | Decides from a command's words, using rules you write. Passes a file change on. |
+| `rules` | Decides from a command's words, using rules you write. Passes all file calls on. |
+| `sandbox` | Approves a call that needs no additional access. Passes requests for more access to the next stage. |
 | `model` | Asks a model to approve or deny. |
 | `human` | Asks you. Passes when Pi has no screen to ask on, as in print and JSON modes. |
 
 Every stage needs a `type`. Its `id` defaults to the type, and two stages of one type need ids of their own, since no two stages may share one. Each stage also takes `onError` (`"deny"` or `"pass"`, default `"deny"`), which says what a failing stage counts as, and `advisory` (default `false`), which turns the stage's decision into a note for later stages.
 
+The extension records completed reviews as `sandbox-decision` entries. For changes that require no additional access it omits the patch from this record. Pi still has the original tool call.
+
 
 #### Rules stage
 
-A rules stage goes in `sandbox.stages`. Put it before `sandbox-by-default` when its deny rules should also stop commands sent without an escalation.
+A rules stage goes in `sandbox.stages`. Put it before `sandbox` when its deny rules should also stop commands sent without an escalation.
 
 ```json
 {
@@ -154,15 +160,15 @@ A line is denied when any command in it matches a deny rule. It is approved when
 
 #### Model stage
 
-Before you enable a model stage, check what its provider will receive. Each review sends the command or the file change, the working directory, the access asked and its reason, your `content` rules, the contents of the instruction files in `files`, what earlier stages noted, and the newest part of the session's prompts, tool calls, and results.
+Before you enable a model stage, check what its provider will receive. Placing it before `sandbox` can send ordinary read paths and full write contents to the provider. A read request includes the path only, but earlier tool results in the session can include file contents. The reviewer also receives the working directory, requested access, any escalation reason, your `content` rules, trusted instruction files, earlier stage notes and recent prompts and tool calls.
 
-Put a model stage after `sandbox-by-default` so it reviews escalations only. With the stages below the model decides every escalation, and you are asked only when its review fails and the stage has `"onError": "pass"`. With `"advisory": true` you decide every escalation yourself, with the model's verdict shown.
+Put a model stage after `sandbox` so it reviews escalations only. With the stages below the model decides every escalation, and you are asked only when its review fails and the stage has `"onError": "pass"`. With `"advisory": true` you decide every escalation yourself, with the model's verdict shown.
 
 ```json
 {
   "sandbox": {
     "stages": [
-      { "id": "sandbox-by-default", "type": "sandbox-by-default" },
+      { "id": "sandbox", "type": "sandbox" },
       {
         "id": "reviewer",
         "type": "model",
@@ -227,7 +233,7 @@ On macOS a missing path is marked `(missing)`.
 
 The sandbox works in a Pi thread of [T3 Code](https://t3.gg/code). Before you use it there, run the thread in Full access or install the [t3-full-access](https://github.com/jmcampanini/pi-extensions/blob/main/extensions/t3-full-access/README.md) extension. Otherwise a call that can change something, such as every `bash` call, goes through T3 Code's own approval before the sandbox sees it.
 
-- When the human stage asks about an escalation or a file change, T3 Code shows the question in one block, with paths and characters such as `*` exactly as the sandbox wrote them, and the choices `Approve`, `Approve, and keep the paths for this session`, and `Deny`. The second approval appears only when there are paths to keep.
+- When the human stage asks about a tool call, T3 Code shows the question in one block, with paths and characters such as `*` exactly as the sandbox wrote them, and the choices `Approve`, `Approve, and keep the paths for this session`, and `Deny`. The second approval appears only when there are paths to keep.
 - The question cuts a long command or reason short and says how much it left out.
 - When you deny, a second question asks for an optional note to the model.
 - T3 Code also lets you type your own answer to the first question. An answer that matches a choice exactly counts as that choice. The sandbox counts any other typed answer as a denial and asks for the note.

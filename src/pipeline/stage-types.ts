@@ -60,7 +60,9 @@ function readStage(
 	}
 	const stage = object(raw, at, [...COMMON, ...types.flatMap((type) => type.fields)]);
 
-	const type = types.find((known) => known.type === stage.type);
+	const type =
+		types.find((known) => known.type === stage.type) ??
+		(stage.type === "sandbox-by-default" ? types.find((known) => known.type === "sandbox") : undefined);
 	if (type === undefined) {
 		throw new Error(`${at}.type must be ${listed(types.map((known) => JSON.stringify(known.type)))}`);
 	}

@@ -76,7 +76,10 @@ function questionAbout(
 	return {
 		prompt: asked(request, access).join("\n"),
 		detail: [
-			clip(request.tool === "bash" ? request.command : patchBody(request.patch), limits?.subject),
+			clip(
+				request.tool === "bash" ? request.command : request.tool === "read" ? request.path : patchBody(request.patch),
+				limits?.subject,
+			),
 			...(reason === undefined ? [] : ["", `Reason: ${clip(reason, limits?.reason)}`]),
 			...shown.map((note) => clip(note, limits?.note)),
 			...(hiddenNotes > 0 ? [`… ${hiddenNotes} more notes from earlier stages not shown here`] : []),
@@ -91,6 +94,7 @@ function questionAbout(
 
 /** What is asked, on one line, or with each thing on a line of its own when there are several to read through. */
 function asked(request: Request, access: Access): string[] {
+	if (request.tool === "read") return ["Read this file in the default sandbox?"];
 	if (request.tool !== "bash") return [`Let ${request.tool} change this file with ${describeAccess(access)}?`];
 
 	const extras =

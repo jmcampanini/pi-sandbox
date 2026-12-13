@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import type { SpecificAccess } from "./engine/access.ts";
+import type { Access, SpecificAccess } from "./engine/access.ts";
 import type { Engine, Launch } from "./engine/engine.ts";
 import { unsandboxed } from "./engine/helper.ts";
 import { takesInProc } from "./engine/linux/bubblewrap.ts";
@@ -17,6 +17,7 @@ import {
 } from "./engine/policy.ts";
 import { isVerdict, type Verdict } from "./model-reviewer/model.ts";
 import {
+	actionName,
 	type Approved,
 	type Denied,
 	type Escalation,
@@ -186,21 +187,29 @@ export function bashRequest(
 	};
 }
 
-/**
- * The request to review before `file` is written, or null when the sandbox lets the write through as it is.
- * `file` has every link resolved. `patch` is asked for only when there is something to review. Throws a `Refused`
- * when the file cannot be written whatever is decided.
- */
+export function readRequest(sandbox: Sandbox, callId: string, path: string): Request {
+	return { id: randomUUID(), callId, cwd: sandbox.where.cwd, tool: "read", path, access: "sandbox" };
+}
+
+type Target = { file: string; opened: string };
+
+function changeAccess({ bySettings, engine }: Sandbox, { file, opened }: Target): Access {
+	const mode = modeAt(bySettings.paths, file);
+	if (mode === "deny") throw new Refused(`${file} is hidden by the sandbox settings.`);
+	if (isProtected(file, bySettings.readOnly)) return "full";
+	if (opensHostProc(opened, engine)) {
+		throw new Refused(`${file} cannot be written, because the sandbox here keeps the host's /proc read-only.`);
+	}
+	if (mode === "write" && modeAt(bySettings.paths, opened) === "write") return "sandbox";
+	return { network: false, write: [file], read: [] };
+}
+
+/** Review the resolved file, even when its helper needs an existing parent to create it. */
 export function changeRequest(
 	sandbox: Sandbox,
-	change: { callId: string; tool: "write" | "edit"; file: string; opened: string; patch(): string },
-): Request | null {
-	const { bySettings, engine } = sandbox;
-	const keptReadOnly = isProtected(change.file, bySettings.readOnly);
-	if (!keptReadOnly && modeAt(bySettings.paths, change.file) === "write") return null;
-	if (!keptReadOnly && opensHostProc(change.opened, engine)) {
-		throw new Refused(`${change.file} cannot be written, because the sandbox here keeps the host's /proc read-only.`);
-	}
+	change: Target & { callId: string; tool: "write" | "edit"; patch(): string },
+): Request {
+	const access = changeAccess(sandbox, change);
 	return {
 		id: randomUUID(),
 		callId: change.callId,
@@ -208,8 +217,18 @@ export function changeRequest(
 		tool: change.tool,
 		path: change.file,
 		patch: change.patch(),
-		access: keptReadOnly ? "full" : { network: false, write: [change.file], read: [] },
+		access,
 	};
+}
+
+/** Recheck against the live sandbox. Only the approved file may require a broader mount for creation. */
+export function approvedChangeAccess(sandbox: Sandbox, target: Target, approved: Access): Access {
+	const need = changeAccess(sandbox, target);
+	if (need === "sandbox") return need;
+	if (approved !== "full" && (need === "full" || approved === "sandbox" || !approved.write.includes(target.file))) {
+		throw new Refused(`${target.file} needs more access than was approved. Send the change again for review.`);
+	}
+	return need === "full" ? need : { ...need, write: [target.opened] };
 }
 
 /**
@@ -247,11 +266,11 @@ const NO_WORKAROUND_NOR_APPROVAL =
  */
 export function denialText(review: ReviewOf<Denied>, options: { nobodyToAsk?: string | undefined } = {}): string {
 	const { request, state } = review;
-	const what = request.tool === "bash" ? "command" : "change";
+	const what = actionName(request);
 	const whoElse =
 		request.tool === "bash"
 			? "only a rule or a model can approve an escalation"
-			: "only a model can approve this change";
+			: `only a model can approve this ${what}`;
 	const nobody =
 		state.by === PIPELINE && options.nobodyToAsk !== undefined ? ` ${options.nobodyToAsk}, so ${whoElse}.` : "";
 	const closing =

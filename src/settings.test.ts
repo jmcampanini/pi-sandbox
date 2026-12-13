@@ -33,7 +33,7 @@ describe("readSettings", () => {
 			{ spelled: "/tmp", path: realpathSync("/tmp") },
 		],
 		stages: [
-			{ id: "sandbox-by-default", type: "sandbox-by-default", onError: "deny", advisory: false, own: null },
+			{ id: "sandbox", type: "sandbox", onError: "deny", advisory: false, own: null },
 			{ id: "human", type: "human", onError: "deny", advisory: false, own: null },
 		],
 	};
@@ -55,6 +55,11 @@ describe("readSettings", () => {
 
 	it("takes the switch without changing anything else", () => {
 		expect(read({ sandbox: { enabled: false } })).toEqual(DEFAULTS);
+	});
+
+	it("accepts the previous sandbox stage name and keeps an explicit id", () => {
+		const stages = [{ id: "local", type: "sandbox-by-default" }, { type: "human" }];
+		expect(read({ sandbox: { stages } }).stages[0]).toMatchObject({ id: "local", type: "sandbox" });
 	});
 
 	it("reads a model stage, with AGENTS.md as the one instruction file unless the stage lists its own", () => {
@@ -247,7 +252,7 @@ describe("readSettings", () => {
 							{ words: ["head"], outcome: "helper" },
 						],
 					},
-					{ type: "sandbox-by-default" },
+					{ type: "sandbox" },
 					{ id: "ask-me", type: "human", onError: "pass", advisory: true },
 				],
 			},
@@ -272,7 +277,7 @@ describe("readSettings", () => {
 					{ words: ["head"], outcome: "helper" },
 				],
 			},
-			{ id: "sandbox-by-default", type: "sandbox-by-default", onError: "deny", advisory: false, own: null },
+			{ id: "sandbox", type: "sandbox", onError: "deny", advisory: false, own: null },
 			{ id: "ask-me", type: "human", onError: "pass", advisory: true, own: null },
 		]);
 	});
@@ -311,7 +316,7 @@ describe("readSettings", () => {
 		[
 			"an unknown stage type",
 			{ sandbox: { stages: [{ id: "a", type: "robot" }] } },
-			'sandbox.stages[0].type must be "rules", "sandbox-by-default", "human", or "model"',
+			'sandbox.stages[0].type must be "rules", "sandbox", "human", or "model"',
 		],
 		[
 			"a model stage that names no model",
@@ -350,7 +355,7 @@ describe("readSettings", () => {
 				sandbox: {
 					stages: [
 						{ id: "a", type: "human" },
-						{ id: "a", type: "sandbox-by-default" },
+						{ id: "a", type: "sandbox" },
 					],
 				},
 			},

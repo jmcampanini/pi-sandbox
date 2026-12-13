@@ -50,6 +50,7 @@ import {
 } from "../../src/model-reviewer/index.ts";
 import {
 	accessAsked,
+	actionName,
 	type Answer,
 	APPROVE,
 	type Question,
@@ -263,7 +264,8 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 	 */
 	const decide = async (request: Request, sandbox: Sandbox, call: Call): Promise<{ access: Access; kept: boolean }> => {
 		const { ctx, signal, progress } = call;
-		const [what, toDoIt] = request.tool === "bash" ? ["command", "run"] : ["change", "make"];
+		const what = actionName(request);
+		const toDoIt = what === "command" ? "run" : what === "read" ? "read" : "make";
 		const stages = stagesFor(sandbox.settings, {
 			evidence: () => sessionEvidence(ctx.sessionManager.getBranch(), request.callId),
 			trustedFiles: (files) => {
@@ -285,7 +287,12 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 			reviewed = await resume({ ...reviewed, state }, answer, stages);
 		}
 		if (signal?.aborted) throw new Error(request.tool === "bash" ? "Command aborted" : "Operation aborted");
-		pi.appendEntry(DECISION_ENTRY, reviewed);
+		if ("patch" in request && request.access === "sandbox") {
+			const { patch: _patch, ...summary } = request;
+			pi.appendEntry(DECISION_ENTRY, { ...reviewed, request: summary });
+		} else {
+			pi.appendEntry(DECISION_ENTRY, reviewed);
+		}
 
 		const { state } = reviewed;
 		if (state.is === "approved") return { access: state.access, kept };

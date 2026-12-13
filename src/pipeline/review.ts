@@ -10,19 +10,23 @@ export type Escalation = {
 };
 
 /**
- * One tool call waiting for a decision. Stages read it and never change it. Every bash call is reviewed, with
- * what the model asked for, if anything. A file tool's call is reviewed only when it needs more than the sandbox
- * gives, and then the access it needs is known from the file it names.
+ * One tool call waiting for a decision. The host determines the access a file operation needs
+ * before review. A read carries only its path, never the file contents.
  */
 export type Request = { id: string; callId: string; cwd: string } & (
 	| { tool: "bash"; command: string; escalation: Escalation | null }
+	| { tool: "read"; path: string; access: "sandbox" }
 	/** `path` is the file with every link resolved, and `patch` is the change in the format of Codex's apply_patch. */
-	| { tool: "write" | "edit"; path: string; patch: string; access: "full" | SpecificAccess }
+	| { tool: "write" | "edit"; path: string; patch: string; access: Access }
 );
 
 /** What a request asks for. */
 export function accessAsked(request: Request): Access {
 	return request.tool === "bash" ? (request.escalation?.access ?? "sandbox") : request.access;
+}
+
+export function actionName(request: Request): "command" | "read" | "change" {
+	return request.tool === "bash" ? "command" : request.tool === "read" ? "read" : "change";
 }
 
 /** Something a stage needs answered before it can decide. */

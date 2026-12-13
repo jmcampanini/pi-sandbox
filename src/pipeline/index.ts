@@ -2,6 +2,7 @@ export { APPROVE, DENY, type HumanCall, humanStage, type QuestionLimits, type Te
 export { editPatch, patchBody, writePatch } from "./patch.ts";
 export {
 	accessAsked,
+	actionName,
 	type Answer,
 	type Approved,
 	type Ask,
@@ -23,7 +24,7 @@ export {
 	type Waiting,
 } from "./review.ts";
 export { type Rule, rulesStage } from "./rules.ts";
-export { sandboxByDefaultStage } from "./sandbox-by-default.ts";
+export { sandboxStage } from "./sandbox.ts";
 export {
 	type AnyStageType,
 	buildStages,

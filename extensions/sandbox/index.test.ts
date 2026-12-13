@@ -225,7 +225,7 @@ const RULES = (rules: unknown[]) => ({
 	sandbox: {
 		stages: [
 			{ id: "my-rules", type: "rules", rules },
-			{ id: "sandbox-by-default", type: "sandbox-by-default" },
+			{ id: "sandbox", type: "sandbox" },
 			{ id: "human", type: "human" },
 		],
 	},
@@ -430,7 +430,7 @@ describe.skipIf(noSandbox)("sandboxed bash", () => {
 
 		expect(result).toEqual({ text: "hello\n", isError: false });
 		expect(readFileSync(join(test.cwd, "note.txt"), "utf8")).toBe("hello\n");
-		const approval = { access: "sandbox", reason: "no escalation asked" };
+		const approval = { access: "sandbox", reason: "no additional access needed" };
 		expect(test.decisions).toEqual([
 			{
 				request: {
@@ -441,8 +441,8 @@ describe.skipIf(noSandbox)("sandboxed bash", () => {
 					command: "echo hello > note.txt && cat note.txt",
 					escalation: null,
 				},
-				steps: [{ stage: "sandbox-by-default", outcome: { outcome: "approve", ...approval } }],
-				state: { is: "approved", by: "sandbox-by-default", ...approval },
+				steps: [{ stage: "sandbox", outcome: { outcome: "approve", ...approval } }],
+				state: { is: "approved", by: "sandbox", ...approval },
 			},
 		]);
 	});
@@ -900,7 +900,7 @@ describe.skipIf(noSandbox)("sandboxed bash", () => {
 	const REVIEWED = (stage: object = {}) => ({
 		sandbox: {
 			stages: [
-				{ id: "sandbox-by-default", type: "sandbox-by-default" },
+				{ id: "sandbox", type: "sandbox" },
 				{ id: "reviewer", type: "model", model: "openai/codex-auto-review", ...stage },
 				{ id: "human", type: "human" },
 			],
@@ -937,7 +937,7 @@ describe.skipIf(noSandbox)("sandboxed bash", () => {
 					escalation: { reason: "the folder is outside the project", access: approval.access },
 				}),
 				steps: [
-					{ stage: "sandbox-by-default", outcome: { outcome: "pass" } },
+					{ stage: "sandbox", outcome: { outcome: "pass" } },
 					{
 						stage: "reviewer",
 						outcome: {
@@ -1214,7 +1214,7 @@ describe.skipIf(noSandbox)("sandboxed bash", () => {
 
 		expect(result).toEqual({ text: "done\n", isError: false });
 		expect(test.asked).toEqual([]);
-		expect(test.decisions[0]).toMatchObject({ state: { by: "sandbox-by-default", access: "sandbox" } });
+		expect(test.decisions[0]).toMatchObject({ state: { by: "sandbox", access: "sandbox" } });
 	});
 
 	it("reviews an escalation for what the sandbox already gives exactly as the same command with none", async () => {
@@ -1403,8 +1403,8 @@ describe.skipIf(noSandbox)("sandboxed bash", () => {
 			expect(test.grants).toEqual([{ write: [outside], read: [] }]);
 			expect(test.decisions.map((decision) => decision.state.is === "waiting" || decision.state.by)).toEqual([
 				"human",
-				"sandbox-by-default",
-				"sandbox-by-default",
+				"sandbox",
+				"sandbox",
 				"human",
 			]);
 		});
@@ -1670,7 +1670,90 @@ describe.skipIf(noSandbox)("sandboxed file tools", () => {
 		expect(lines.text).not.toContain("line 4002");
 		expect(image.images).toEqual(["image/png"]);
 		expect(test.asked).toEqual([]);
-		expect(test.decisions).toEqual([]);
+		expect(test.decisions.map(({ request }) => request.tool)).toEqual(["write", "edit", "read", "read", "read"]);
+		for (const decision of test.decisions) {
+			expect(decision.state).toMatchObject({ is: "approved", by: "sandbox", access: "sandbox" });
+			expect(decision.request).not.toHaveProperty("patch");
+		}
+	});
+
+	it("lets a human stage veto a read, write or edit in the writable project", async () => {
+		const test = setup({ sandbox: { stages: [{ type: "human" }] } }, { select: "Deny", input: "Leave it alone." });
+		const path = join(test.cwd, "notes.txt");
+		writeFileSync(path, "original");
+		await expect(test.file("read", { path })).rejects.toThrow("Denied by human. Leave it alone.");
+		await expect(test.file("write", { path, content: "new" })).rejects.toThrow("Denied by human");
+		await expect(test.file("edit", { path, edits: [{ oldText: "original", newText: "new" }] })).rejects.toThrow(
+			"Denied by human",
+		);
+		expect(test.asked).toHaveLength(3);
+		expect(test.asked[0]).toBe(`Read this file in the default sandbox?\n\n${path}`);
+		expect(readFileSync(path, "utf8")).toBe("original");
+	});
+
+	it("sends a read path to an earlier model once, without the file contents", async () => {
+		const test = setup({
+			sandbox: { stages: [{ type: "model", model: "test/reviewer", files: [] }, { type: "sandbox" }] },
+		});
+		const path = join(test.cwd, "notes.txt");
+		writeFileSync(path, "private contents");
+		test.model.answers.push(
+			JSON.stringify({
+				outcome: "deny",
+				risk_level: "high",
+				user_authorization: "unknown",
+				rationale: "Out of scope.",
+			}),
+		);
+		await expect(test.file("read", { path })).rejects.toThrow("Denied by model. Out of scope.");
+		expect(test.model.requests).toHaveLength(1);
+		const action = test.model.requests[0]!.parts.at(-1)!;
+		expect(action).toContain('"tool": "read"');
+		expect(action).toContain(path);
+		expect(action).not.toContain("private contents");
+		expect(action).not.toContain("patch");
+	});
+
+	it("keeps routine file operations away from a model after the sandbox stage", async () => {
+		const test = setup(
+			{
+				sandbox: {
+					stages: [
+						{ type: "rules" },
+						{ type: "sandbox" },
+						{ type: "model", model: "test/reviewer" },
+						{ type: "human" },
+					],
+				},
+			},
+			{},
+		);
+		const path = "notes.txt";
+		await test.file("write", { path, content: "old" });
+		await test.file("edit", { path, edits: [{ oldText: "old", newText: "new" }] });
+		expect((await test.file("read", { path })).text).toBe("new");
+		expect(test.model.requests).toEqual([]);
+		expect(test.asked).toEqual([]);
+		expect(test.decisions.map(({ state }) => state)).toEqual(
+			Array(3).fill(expect.objectContaining({ is: "approved", by: "sandbox" })),
+		);
+	});
+
+	it("does not follow a read redirected while a human was deciding", async () => {
+		const test = setup(
+			{ sandbox: { stages: [{ type: "human" }] } },
+			{
+				select: "Approve",
+				whenAsked: () => {
+					renameSync(join(test.cwd, "notes"), join(test.cwd, "old"));
+					symlinkSync(join(test.cwd, "other"), join(test.cwd, "notes"));
+				},
+			},
+		);
+		writeFileSync(join(test.cwd, "notes"), "original");
+		writeFileSync(join(test.cwd, "other"), "other");
+		await expect(test.file("read", { path: "notes" })).rejects.toThrow("changed location during review");
+		expect(test.asked).toHaveLength(1);
 	});
 
 	it("opens no hidden path, however it is reached, in the same words whether or not it is there", async () => {
@@ -1697,6 +1780,7 @@ describe.skipIf(noSandbox)("sandboxed file tools", () => {
 		expect(readFileSync(key, "utf8")).toBe("s3cret\n");
 		expect(readFileSync(join(test.cwd, "public.txt"), "utf8")).toBe("public\n");
 		expect(test.asked).toEqual([]);
+		expect(test.decisions).toEqual([]);
 	});
 
 	it("reads a hidden path once the user opens it with /sandbox read", async () => {
@@ -1813,6 +1897,20 @@ describe.skipIf(noSandbox)("sandboxed file tools", () => {
 		expect(test.asked).toEqual([`Let write change this file with no sandbox?\n\n*** Add File: ${file}\n+{}`]);
 		expect(readFileSync(file, "utf8")).toBe("{}\n");
 		expect(test.decisions[0]).toMatchObject({ state: { is: "approved", access: "full" } });
+	});
+
+	it("refuses an earlier sandbox approval when the target becomes protected during review", async () => {
+		const test = setup(
+			{ sandbox: { stages: [{ type: "human" }] } },
+			{
+				select: "Approve",
+				whenAsked: () => mkdirSync(join(test.cwd, ".git")),
+			},
+		);
+		await expect(test.file("write", { path: ".git/config", content: "unapproved" })).rejects.toThrow(
+			"needs more access",
+		);
+		expect(existsSync(join(test.cwd, ".git/config"))).toBe(false);
 	});
 
 	it.each([
@@ -2042,7 +2140,7 @@ describe.skipIf(noSandbox)("sandboxed file tools", () => {
 			{
 				sandbox: {
 					stages: [
-						{ id: "sandbox-by-default", type: "sandbox-by-default" },
+						{ id: "sandbox", type: "sandbox" },
 						{ id: "reviewer", type: "model", model: "openai/codex-auto-review", files: [] },
 					],
 				},
