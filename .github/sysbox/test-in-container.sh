@@ -7,7 +7,9 @@ summary=/out/summary.md
 note() { printf '%s\n' "$*" | tee -a "$summary"; }
 
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends bubblewrap ca-certificates git libatomic1 python3 >/dev/null
+packages=(bubblewrap ca-certificates git libatomic1 python3)
+apt-get install -y -qq --no-install-recommends "${packages[@]}" >/dev/null
+dpkg-query -W "${packages[@]}"
 
 useradd -m -u 1000 tester
 as_tester() { runuser -u tester -- env HOME=/home/tester PATH=/usr/local/bin:/usr/bin:/bin MISE_DATA_DIR=/opt/mise "$@"; }

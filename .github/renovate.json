@@ -5,6 +5,12 @@
   "prConcurrentLimit": 0,
   "prHourlyLimit": 0,
   "labels": ["dependencies"],
+  "lockFileMaintenance": {
+    "automerge": true
+  },
+  "constraints": {
+    "npm": ">=11.10.0"
+  },
   "packageRules": [
     {
       "matchManagers": ["npm"],
@@ -13,16 +19,29 @@
     {
       "matchManagers": ["npm"],
       "matchUpdateTypes": ["minor", "patch"],
-      "groupName": "npm minor and patch",
+      "groupName": "npm minor and patch"
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["dependencies", "optionalDependencies"],
+      "rangeStrategy": "pin"
+    },
+    {
+      "description": "These tools run only during checks. The extension imports typebox at runtime, so it stays in the manual group.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["devDependencies"],
+      "matchPackageNames": ["@types/node", "vite", "vitest"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "npm checks",
       "automerge": true
     },
     {
-      "description": "The pi packages are released together at one version, so they move in one pull request of their own.",
+      "description": "Pi packages move together and need review because a release can break the host integration.",
       "matchManagers": ["npm"],
       "matchPackageNames": ["@earendil-works/**"],
       "groupName": "pi",
       "separateMajorMinor": false,
-      "automerge": true
+      "automerge": false
     },
     {
       "description": "oxlint-tsgolint embeds its own TypeScript compiler, so the Oxc tools and typescript move in one pull request of their own.",

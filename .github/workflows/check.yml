@@ -91,6 +91,7 @@ jobs:
           echo "$SYSBOX_SHA256  $deb" | sha256sum -c -
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get install -y "$deb"
+          dpkg-query -W sysbox-ce
 
       - name: Run the sandbox tests in a Sysbox container
         run: |
