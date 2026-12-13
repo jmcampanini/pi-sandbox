@@ -16,9 +16,18 @@ concurrency:
 
 jobs:
   check:
-    name: check
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: check
+            runner: ubuntu-latest
+            proc: own
+          - name: check-macos
+            runner: macos-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,7 +51,7 @@ jobs:
         id: check
         env:
           SANDBOX_TESTS: required
-          SANDBOX_PROC: own
+          SANDBOX_PROC: ${{ matrix.proc }}
         run: mise run check
 
       - name: Verify check left the checkout unchanged
@@ -55,3 +64,47 @@ jobs:
             echo "check must leave tracked and untracked files unchanged."
             exit 1
           fi
+
+  sandbox-sysbox:
+    name: sandbox-sysbox-0.6
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SYSBOX_VERSION: 0.6.7
+      SYSBOX_SHA256: b7ac389e5a19592cadf16e0ca30e40919516128f6e1b7f99e1cb4ff64554172e
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+
+      - name: Install npm packages
+        run: mise run install
+
+      - name: Install Sysbox
+        run: |
+          deb="$RUNNER_TEMP/sysbox-ce_${SYSBOX_VERSION}.linux_amd64.deb"
+          curl -fsSL -o "$deb" "https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}/sysbox-ce_${SYSBOX_VERSION}.linux_amd64.deb"
+          echo "$SYSBOX_SHA256  $deb" | sha256sum -c -
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get install -y "$deb"
+          dpkg-query -W sysbox-ce
+
+      - name: Run the sandbox tests in a Sysbox container
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm --runtime=sysbox-runc \
+            -e RUNTIME_VERSION="$SYSBOX_VERSION" \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$(type -P mise):/usr/local/bin/mise:ro" \
+            -v "$(dirname "$(dirname "$(dirname "$(mise where node)")")"):/opt/mise:ro" \
+            -v "$RUNNER_TEMP/out:/out" \
+            ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb \
+            bash /src/.github/sysbox/test-in-container.sh
+
+      - name: Summarize
+        if: ${{ always() }}
+        run: cat "$RUNNER_TEMP/out/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true

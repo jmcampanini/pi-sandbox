@@ -27,18 +27,29 @@
       "rangeStrategy": "pin"
     },
     {
-      "description": "The pi packages are released together at one version, so they move in one pull request of their own.",
+      "description": "These tools run only during checks. The extension imports typebox at runtime, so it stays in the manual group.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["devDependencies"],
+      "matchPackageNames": ["@types/node", "vite", "vitest"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "npm checks",
+      "automerge": true
+    },
+    {
+      "description": "Pi packages move together and need review because a release can break the host integration.",
       "matchManagers": ["npm"],
       "matchPackageNames": ["@earendil-works/**"],
       "groupName": "pi",
-      "separateMajorMinor": false
+      "separateMajorMinor": false,
+      "automerge": false
     },
     {
       "description": "oxlint-tsgolint embeds its own TypeScript compiler, so the Oxc tools and typescript move in one pull request of their own.",
       "matchManagers": ["npm"],
       "matchPackageNames": ["oxlint", "oxlint-tsgolint", "oxfmt", "typescript"],
       "groupName": "oxc",
-      "separateMajorMinor": false
+      "separateMajorMinor": false,
+      "automerge": true
     },
     {
       "description": "mise lock owns the files under .mise/locks, so the npm manager leaves the package.json there alone.",
