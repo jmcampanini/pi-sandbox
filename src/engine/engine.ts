@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { chooseProcMount, type PathKind, planBubblewrap, type ProcMount } from "./linux/bubblewrap.ts";
-import { isInside, type ProtectedPath, type Policy } from "./policy.ts";
+import { isInside, type ProtectedPath, type ResolvedPolicy as Policy } from "./policy.ts";
 import { unixSocketFilter } from "./linux/seccomp.ts";
 import { seatbeltProfile } from "./macos/seatbelt.ts";
 

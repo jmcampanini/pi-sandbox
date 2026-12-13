@@ -5,7 +5,7 @@ const NETWORK = { network: true, write: [], read: [] };
 const RULES: Rule[] = [
 	{ words: ["gh", "pr", "view"], outcome: "approve", access: NETWORK },
 	{ words: ["npm", "install"], outcome: "approve", access: { network: true, write: ["~/.npm"], read: [] } },
-	{ words: ["git", "push"], outcome: "approve", access: "full" },
+	{ words: ["git", "push"], outcome: "approve", access: "sandbox" },
 	{ words: ["git", "push", "--force"], outcome: "deny" },
 	{ words: ["rm", "-rf", "/"], outcome: "deny", reason: "Never delete the root." },
 	{ words: ["head"], outcome: "helper" },
@@ -46,15 +46,43 @@ describe("reviewWithRules", () => {
 		expect(reviewWithRules(RULES, "gh pr view 12 > ~/.bashrc")).toEqual({ outcome: "pass" });
 	});
 
-	it("grants everything the matching approve rules grant", () => {
-		expect(reviewWithRules(RULES, "gh pr view 12; npm install")).toEqual({
+	it("intersects approvals and passes the whole request when the common grant is too small", () => {
+		expect(reviewWithRules(RULES, "gh pr view 12; npm install", NETWORK)).toMatchObject({
 			outcome: "approve",
-			access: { network: true, write: ["~/.npm"], read: [] },
-			reason: "matches rules gh pr view, npm install",
+			access: NETWORK,
 		});
-		expect(reviewWithRules(RULES, "gh pr view 12 && git push")).toMatchObject({ outcome: "approve", access: "full" });
+		expect(reviewWithRules(RULES, "gh pr view 12 && git push", NETWORK)).toEqual({ outcome: "pass" });
+		expect(reviewWithRules(RULES, "gh pr view 12 && git push")).toMatchObject({
+			outcome: "approve",
+			access: "sandbox",
+		});
+		expect(reviewWithRules(RULES, "gh pr view 12 | head", NETWORK)).toMatchObject({
+			outcome: "approve",
+			access: NETWORK,
+		});
 	});
-
+	it("prefers the longest approval, intersects ties and treats read as narrower than write", () => {
+		const rules: Rule[] = [
+			{ words: ["git"], outcome: "approve", access: "sandbox" },
+			{ words: ["git", "fetch"], outcome: "approve", access: { ...NETWORK, write: ["/cache"] } },
+			{
+				words: ["git", "fetch"],
+				outcome: "approve",
+				access: { ...NETWORK, read: ["/cache/pkg"], write: ["/cache/out"] },
+			},
+		];
+		const grant = { ...NETWORK, read: ["/cache/pkg"], write: ["/cache/out"] };
+		expect(reviewWithRules(rules, "git fetch origin", { ...NETWORK, read: ["/cache/pkg/one"] })).toMatchObject({
+			outcome: "approve",
+			access: grant,
+		});
+		expect(reviewWithRules(rules, "git fetch origin", { ...NETWORK, write: ["/cache/pkg"] })).toEqual({
+			outcome: "pass",
+		});
+		expect(reviewWithRules([...rules, { words: ["git"], outcome: "deny" }], "git fetch")).toMatchObject({
+			outcome: "deny",
+		});
+	});
 	it("denies over an approve rule that also matches", () => {
 		expect(reviewWithRules(RULES, "git push --force origin main")).toEqual({
 			outcome: "deny",

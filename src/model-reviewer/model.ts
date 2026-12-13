@@ -1,10 +1,15 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { isRecord } from "../engine/access.ts";
-import { accessAsked, actionName, type Outcome, type Request, type Step } from "../pipeline/review.ts";
-import type { StageType } from "../pipeline/stage-types.ts";
-import { optional, strings } from "../pipeline/values.ts";
+import {
+	stage,
+	type Stage,
+	type StageOptions,
+	actionName,
+	type Outcome,
+	type ReviewRequest,
+	type Step,
+} from "../pipeline/review.ts";
 import type { EvidenceEntry } from "./evidence.ts";
-import type { TrustedFile } from "./policy.ts";
 import { type ReviewPrompt, reviewPrompt } from "./prompt.ts";
 
 /** A model as its host names it, `provider/id` in settings. */
@@ -16,14 +21,10 @@ export interface ModelRef {
 /** The settings only a model stage takes. */
 export interface ModelSettings {
 	model: ModelRef;
-	/** Instruction files the reviewer trusts. */
-	files: string[];
+
 	/** Rules of the user's own that the reviewer follows. */
 	content: string[];
 }
-
-/** The instruction file a model stage reads unless its `files` say otherwise. Many folders have none, which is fine. */
-export const DEFAULT_INSTRUCTION_FILE = "AGENTS.md";
 
 const RISK_LEVELS = ["low", "medium", "high", "critical"] as const;
 const AUTHORIZATIONS = ["unknown", "low", "medium", "high"] as const;
@@ -43,8 +44,6 @@ export type Ask = (prompt: ReviewPrompt, signal: AbortSignal) => Promise<string>
 export interface ReviewerHost {
 	/** The session so far, oldest first, without the call under review. */
 	evidence(): EvidenceEntry[];
-	/** The instruction files `files` names, as they read when the session loaded. Throws when one cannot be used. */
-	trustedFiles(files: readonly string[]): TrustedFile[];
 	/** Throws when the host has no such model. */
 	connect(model: ModelRef): Ask;
 	/** Tells the user what the call is waiting for. */
@@ -61,13 +60,12 @@ const FIRST_PAUSE_MS = 200;
 export async function reviewWithModel(
 	stage: ModelSettings,
 	host: ReviewerHost,
-	request: Request,
+	request: ReviewRequest,
 	steps: readonly Step[],
 ): Promise<Outcome> {
 	const ask = host.connect(stage.model);
 	const prompt = reviewPrompt({
 		rules: stage.content,
-		files: host.trustedFiles(stage.files),
 		evidence: host.evidence(),
 		steps,
 		request,
@@ -81,31 +79,14 @@ export async function reviewWithModel(
 	if (verdict.outcome === "deny") return { outcome: "deny", reason: verdict.rationale, data: verdict };
 	return {
 		outcome: "approve",
-		access: accessAsked(request),
+		access: request.access,
 		reason: verdict.rationale,
 		data: verdict,
 	};
 }
 
-export const modelStage: StageType<ModelSettings, ReviewerHost> = {
-	type: "model",
-	fields: ["model", "files", "content"],
-	read: (fields, { at }) => ({
-		model: readModel(fields.model, `${at}.model`),
-		files: optional(fields.files, `${at}.files`, strings) ?? [DEFAULT_INSTRUCTION_FILE],
-		content: optional(fields.content, `${at}.content`, strings) ?? [],
-	}),
-	build: (settings, host) => (request, steps) => reviewWithModel(settings, host, request, steps),
-};
-
-/** A model id may hold slashes of its own, so the provider ends at the first one. */
-function readModel(raw: unknown, at: string): ModelRef {
-	const [provider, ...rest] = typeof raw === "string" ? raw.split("/") : [];
-	const id = rest.join("/");
-	if (!provider || id === "") {
-		throw new Error(`${at} must name the model that reviews, written provider/id, such as "openai/codex-auto-review"`);
-	}
-	return { provider, id };
+export function model(options: StageOptions & ModelSettings & { host: ReviewerHost }): Stage {
+	return stage("model", options, (request, steps) => reviewWithModel(options, options.host, request, steps));
 }
 
 /** Reads a verdict out of the model's text, which may wrap the JSON in other words. Returns undefined unless all four fields are there. */

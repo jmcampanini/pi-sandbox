@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EDIT, ESCALATED, PLAIN } from "./fixtures.ts";
-import { humanStage, type QuestionLimits } from "./human.ts";
-import type { Answer, Request, Step } from "./review.ts";
+import { human, type QuestionLimits } from "./human.ts";
+import type { Answer, ReviewRequest, Step } from "./review.ts";
 
 const LIMITS: QuestionLimits = {
 	subject: { lines: 10, chars: 600 },
@@ -10,9 +10,9 @@ const LIMITS: QuestionLimits = {
 	notes: 5,
 };
 
-const ask = (request: Request, steps: Step[] = [], limits?: QuestionLimits) =>
-	humanStage.build(null, { questionLimits: limits })(request, steps);
-const answer = (request: Request, given: Answer) => humanStage.build(null, {})(request, [], given);
+const ask = (request: ReviewRequest, steps: Step[] = [], limits?: QuestionLimits) =>
+	human({ questionLimits: limits }).review(request, steps);
+const answer = (request: ReviewRequest, given: Answer) => human().review(request, [], given);
 
 const left = (stage: string, data: number): Step => ({ stage, outcome: { outcome: "pass", data } });
 
@@ -58,11 +58,11 @@ describe("the human stage", () => {
 		const reason = "r".repeat(400);
 		const steps = Array.from({ length: 7 }, (_, index) => left(`stage-${index + 1}`, index + 1));
 
-		const asked = await ask({ ...PLAIN, command, escalation: { reason, access: "full" } }, steps);
+		const asked = await ask({ ...PLAIN, action: { ...PLAIN.action, command }, reason }, steps);
 
 		expect(asked).toMatchObject({
 			question: {
-				prompt: "Run this command with no sandbox?",
+				prompt: "Run this command with the default sandbox?",
 				detail: [command, "", `Reason: ${reason}`, ...steps.map((step, index) => `${step.stage}: ${index + 1}`)].join(
 					"\n",
 				),
@@ -74,11 +74,7 @@ describe("the human stage", () => {
 		const command = Array.from({ length: 40 }, (_, line) => `echo line-${line + 1}`).join("\n");
 		const steps = Array.from({ length: 7 }, (_, index) => left(`stage-${index + 1}`, index + 1));
 
-		const asked = await ask(
-			{ ...PLAIN, command, escalation: { reason: "r".repeat(400), access: "full" } },
-			steps,
-			LIMITS,
-		);
+		const asked = await ask({ ...PLAIN, action: { ...PLAIN.action, command }, reason: "r".repeat(400) }, steps, LIMITS);
 
 		expect(asked).toMatchObject({
 			question: {
@@ -102,22 +98,21 @@ describe("the human stage", () => {
 	it("asks about a file change with its patch", async () => {
 		expect(await ask(EDIT)).toMatchObject({
 			question: {
-				prompt: "Let edit change this file with the sandbox plus write /repo/vendor/retry.js?",
+				prompt: "Write this file with the sandbox plus write /repo/vendor/retry.js?",
 				detail: "*** Update File: /repo/vendor/retry.js\n@@\n-delay: 100\n+delay: 250",
 			},
 		});
 	});
 
-	it("asks to change a file with no sandbox when that is what the change needs", async () => {
-		expect(await ask({ ...EDIT, access: "full" })).toMatchObject({
-			question: { prompt: "Let edit change this file with no sandbox?" },
+	it("shows a write diff supplied by a host without patch markers", async () => {
+		expect(await ask({ ...EDIT, action: { ...EDIT.action, diff: "-old\n+new" } })).toMatchObject({
+			question: { detail: "/repo/vendor/retry.js\n-old\n+new" },
 		});
 	});
-
 	it("approves with the access that was asked", async () => {
 		expect(await answer(ESCALATED, { choice: "approve" })).toEqual({
 			outcome: "approve",
-			access: ESCALATED.escalation!.access,
+			access: ESCALATED.access,
 			reason: "approved by user",
 		});
 	});

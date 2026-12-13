@@ -1,19 +1,12 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { connectModel, fencedForT3Code, modelProblem, PROMPT_ENTRY, promptMark, sessionEvidence } from "./host.ts";
+import { connectModel, modelProblem, PROMPT_ENTRY, promptMark, sessionEvidence } from "./host.ts";
 
 const entry = (fields: object): SessionEntry =>
 	({ id: "e", parentId: null, timestamp: "2026-12-06T00:00:00.000Z", ...fields }) as SessionEntry;
 const message = (fields: object): SessionEntry => entry({ type: "message", message: { timestamp: 0, ...fields } });
 const typed = (text: string): SessionEntry =>
 	entry({ type: "custom", customType: PROMPT_ENTRY, data: promptMark(text) });
-
-describe("fencedForT3Code", () => {
-	it("opens and closes the block with a fence longer than any run of backticks in the text", () => {
-		expect(fencedForT3Code("ls ~/.cache")).toBe("```text\nls ~/.cache\n```");
-		expect(fencedForT3Code("echo `a` ```` b")).toBe("`````text\necho `a` ```` b\n`````");
-	});
-});
 
 describe("sessionEvidence", () => {
 	it("keeps the user's messages, the tool calls, and the tool results, and drops what the agent wrote", () => {

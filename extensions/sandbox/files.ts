@@ -6,27 +6,18 @@ import {
 	createWriteToolDefinition,
 	defineTool,
 	detectSupportedImageMimeTypeFromFile,
+	generateUnifiedPatch,
 	type EditOperations,
 	type ExtensionAPI,
 	type ExtensionContext,
 	type ReadOperations,
 	type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
-import { approvedChangeAccess, changeRequest, readRequest, type Sandbox } from "../../src/index.ts";
-import {
-	type Access,
-	absolutePath,
-	type FileOperation,
-	helperProgram,
-	type Launch,
-	modeAt,
-	type Policy,
-	runHelper,
-	type SpecificAccess,
-	streamHelper,
-	unsandboxed,
-} from "../../src/engine/index.ts";
-import { editPatch, type Request, writePatch } from "../../src/pipeline/index.ts";
+import { execute, write, writeAccess, type Approved, type ReviewOf, type ReviewRequest } from "../../src/index.ts";
+import { absolutePath, lockedMode, modeAt, sandboxFiles } from "../../src/engine/index.ts";
+import { failure } from "../../src/engine/helper.ts";
+import { writePatch } from "../../src/pipeline/index.ts";
+import type { Sandbox } from "./session.ts";
 
 /** The parts of one tool call a review needs. */
 export interface Call {
@@ -42,9 +33,7 @@ export interface FileToolHost {
 	/** Throws, for the model to read, when nothing can run. */
 	ready(ctx: ExtensionContext): Sandbox;
 	/** Reviews one file call, keeps approved paths for the session when asked, and throws on denial. */
-	approve(request: Request, sandbox: Sandbox, call: Call): Promise<Access>;
-	/** The policy a call runs under: `access` on top of what the session keeps open. */
-	policyFor(sandbox: Sandbox, access: "sandbox" | SpecificAccess): Policy;
+	approve(request: ReviewRequest, sandbox: Sandbox, call: Call): Promise<ReviewOf<Approved>>;
 }
 
 const READ_GUIDELINE =
@@ -82,36 +71,26 @@ export function fileTools(pi: ExtensionAPI, host: FileToolHost): (on: boolean) =
 		promptGuidelines: [...(piWrite.promptGuidelines ?? []), CHANGE_GUIDELINE("write")],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const operations = host.on()
-				? changeOperations(host, "write", toolCallId, { ctx, signal, progress: progressOn(onUpdate) }, (file) =>
-						writePatch(file, params.content, existsSync(file)),
-					)
+				? changeOperations(host, "write", toolCallId, { ctx, signal, progress: progressOn(onUpdate) })
 				: undefined;
-			return createWriteToolDefinition(ctx.cwd, operations && { operations }).execute(
-				toolCallId,
-				params,
-				signal,
-				onUpdate,
-				ctx,
-			);
+			const own = createWriteToolDefinition(ctx.cwd, operations && { operations });
+			return own.execute(toolCallId, params, signal, onUpdate, ctx);
 		},
 	});
 
 	const edit = defineTool({
 		...piEdit,
+		/** Pi's eager preview reads the file directly. Let the sandboxed result supply the diff. */
+		renderCall(args, theme, context) {
+			return piEdit.renderCall!(args, theme, { ...context, argsComplete: false });
+		},
 		promptGuidelines: [...(piEdit.promptGuidelines ?? []), CHANGE_GUIDELINE("edit")],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const operations = host.on()
-				? changeOperations(host, "edit", toolCallId, { ctx, signal, progress: progressOn(onUpdate) }, (file) =>
-						editPatch(file, params.edits),
-					)
+				? changeOperations(host, "edit", toolCallId, { ctx, signal, progress: progressOn(onUpdate) })
 				: undefined;
-			return createEditToolDefinition(ctx.cwd, operations && { operations }).execute(
-				toolCallId,
-				params,
-				signal,
-				onUpdate,
-				ctx,
-			);
+			const own = createEditToolDefinition(ctx.cwd, operations && { operations });
+			return own.execute(toolCallId, params, signal, onUpdate, ctx);
 		},
 	});
 
@@ -139,16 +118,15 @@ export function progressOn<Details>(
  * Throws, for the model to read, when the settings hide `path` as spelled or as resolved. The message is the same
  * whether or not the path exists, so it tells nothing of what a hidden folder holds.
  */
-function visibleTarget(path: string, tool: "read" | "write" | "edit", { where, bySettings }: Sandbox): string {
+function visibleTarget(path: string, tool: "read" | "write" | "edit", { where, policy }: Sandbox): string {
 	const target = absolutePath(path, where);
 	for (const place of [path, target]) {
-		if (modeAt(bySettings.paths, place) !== "deny") continue;
-		const [verb, mode, missing] =
-			tool === "read"
-				? ["open", "read", ""]
-				: tool === "edit"
-					? ["change", "write", ""]
-					: ["change", "write", ", or with a folder above it that exists when the file is still to be made"];
+		if (modeAt(policy.paths, place) !== "deny") continue;
+		if (lockedMode(policy.paths, place) === "deny")
+			throw new Error(`${place} is locked and hidden by the sandbox settings.`);
+		const verb = tool === "read" ? "open" : "change";
+		const mode = tool === "read" ? "read" : "write";
+		const missing = tool === "write" ? ", or with a folder above it that exists when the file is still to be made" : "";
 		throw new Error(
 			`${place} is hidden by the user's sandbox settings, so ${tool} cannot ${verb} it. Only the user can open it to ${tool}, by typing /sandbox ${mode} with the path${missing}.`,
 		);
@@ -162,26 +140,30 @@ function visibleTarget(path: string, tool: "read" | "write" | "edit", { where, b
  */
 function readOperations(host: FileToolHost, callId: string, call: Call): ReadOperations {
 	const ready = host.ready(call.ctx);
-	let approved: string | undefined;
-	const checked = (path: string) => {
-		if (visibleTarget(path, "read", ready) !== approved)
-			throw new Error("The file changed location during review. Send the read again.");
-		return path;
+	let approvedTarget: string | undefined;
+	const checkedPath = (path: string) => {
+		const target = visibleTarget(path, "read", host.ready(call.ctx));
+		if (target !== approvedTarget) throw new Error("The file changed location during review. Send the read again.");
+		return path.startsWith("/proc/") ? path : target;
 	};
-	const launch = (operation: FileOperation, path: string) => {
-		return ready.engine.launch(helperProgram(operation, checked(path)), host.policyFor(ready, "sandbox"));
-	};
+	const files = () => sandboxFiles(host.ready(call.ctx));
 
 	return {
 		access: async (path) => {
 			const target = visibleTarget(path, "read", ready);
-			await host.approve(readRequest(ready, callId, path), ready, call);
-			approved = target;
-			await runHelper(launch("access-read", path), undefined, call.signal);
+			const reviewedPath = path.startsWith("/proc/") ? path : target;
+			if (!path.startsWith("/proc/") && (target !== path || !existsSync(path))) {
+				const resolved = await files().inspect("resolve", path, call.signal);
+				if (resolved.toString("utf8") !== reviewedPath)
+					throw new Error("This file points to a different location inside the sandbox.");
+			}
+			await host.approve({ id: callId, action: { kind: "read", path: reviewedPath }, access: "sandbox" }, ready, call);
+			approvedTarget = target;
+			await files().inspect("access-read", checkedPath(path), call.signal);
 		},
-		readFile: (path) => runHelper(launch("read", path), undefined, call.signal),
-		detectImageMimeType: (path) => detectSupportedImageMimeTypeFromFile(checked(path)),
-		createReadStream: (path, options) => streamHelper(launch("read", path), options.signal),
+		readFile: (path) => files().inspect("read", checkedPath(path), call.signal),
+		detectImageMimeType: (path) => detectSupportedImageMimeTypeFromFile(checkedPath(path)),
+		createReadStream: (path, options) => files().stream(checkedPath(path), options.signal),
 	};
 }
 
@@ -195,80 +177,74 @@ function changeOperations(
 	tool: "write" | "edit",
 	toolCallId: string,
 	call: Call,
-	patch: (file: string) => string,
 ): WriteOperations & EditOperations {
 	const ready = host.ready(call.ctx);
-	const inSandbox = (operation: FileOperation, file: string, policy: Policy, input?: Buffer): Promise<Buffer> =>
-		runHelper(ready.engine.launch(helperProgram(operation, file), policy), input, call.signal);
-	const unescalated = () => host.policyFor(ready, "sandbox");
+	const inSandbox = (operation: "resolve" | "access-read" | "read", file: string): Promise<Buffer> => {
+		return sandboxFiles(host.ready(call.ctx)).inspect(operation, file, call.signal);
+	};
+
+	const resolveFile = async (path: string): Promise<string> => {
+		visibleTarget(path, tool, ready);
+		const file = (await inSandbox("resolve", path)).toString("utf8");
+		visibleTarget(file, tool, ready);
+		if (statSync(file, { throwIfNoEntry: false })?.isDirectory()) {
+			throw new Error(`${file} is a folder, and ${tool} changes files only.`);
+		}
+		const link = linkOnTheWay(file);
+		if (link !== undefined) {
+			throw new Error(
+				`${link} is a link that leads nowhere the sandbox can follow, so ${tool} cannot write through it. Write to the path it should lead to.`,
+			);
+		}
+		return file;
+	};
 
 	let found: Promise<string> | undefined;
-	const fileAt = (path: string): Promise<string> =>
-		(found ??= (async () => {
-			visibleTarget(path, tool, ready);
-			const file = (await inSandbox("resolve", path, unescalated())).toString("utf8");
-			visibleTarget(file, tool, ready);
-			if (statSync(file, { throwIfNoEntry: false })?.isDirectory()) {
-				throw new Error(`${file} is a folder, and ${tool} changes files only.`);
-			}
-			const link = linkOnTheWay(file);
-			if (link !== undefined) {
-				throw new Error(
-					`${link} is a link that leads nowhere the sandbox can follow, so ${tool} cannot write through it. Write to the path it should lead to.`,
-				);
-			}
-			return file;
-		})());
+	const fileAt = (path: string): Promise<string> => (found ??= resolveFile(path));
 
-	/** The reviewed path is the file. Only the helper needs to know which parent opens it for creation. */
-	const launchToWrite = async (file: string, read: Buffer | undefined): Promise<Launch> => {
-		const program = helperProgram("write", file);
-		const opened = (): string => (existsSync(file) ? file : openedToCreate(file));
-		const request = changeRequest(ready, {
-			callId: toolCallId,
-			tool,
-			file,
-			opened: opened(),
-			patch: () => patch(file),
-		});
-		const approved = await host.approve(request, ready, call);
-		if (read !== undefined && !(await inSandbox("read", file, unescalated())).equals(read)) {
+	const writeFile = async (file: string, content: string) => {
+		const exclusive = read === undefined && !existsSync(file);
+		const diff =
+			read === undefined
+				? writePatch(file, content, !exclusive)
+				: generateUnifiedPatch(file, read.toString("utf8"), content, 0);
+		const approval = await host.approve(
+			{
+				id: toolCallId,
+				access: writeAccess(ready.policy, file, ready.engine),
+				action: { kind: "write", path: file, diff },
+			},
+			ready,
+			call,
+		);
+		if (read !== undefined && !(await inSandbox("read", file)).equals(read)) {
 			throw new Error(
 				`${file} changed while this edit was reviewed, so nothing was written. Read it and send the edit again.`,
 			);
 		}
 		const live = host.ready(call.ctx);
-		const access = approvedChangeAccess(live, { file, opened: opened() }, approved);
-		if (access === "full") return unsandboxed(program);
-		return live.engine.launch(program, host.policyFor(live, access));
+		const { exitCode, output } = await execute(live.policy, approval, write(file, content, { exclusive }), {
+			engine: live.engine,
+			where: live.where,
+			signal: call.signal,
+		});
+		if (exitCode !== 0) throw failure(output.toString("utf8"));
 	};
-
 	let read: Buffer | undefined;
 	return {
 		access: async (path) => {
-			await inSandbox("access-read", await fileAt(path), unescalated());
+			await inSandbox("access-read", await fileAt(path));
 		},
 		readFile: async (path) => {
-			read = await inSandbox("read", await fileAt(path), unescalated());
+			read = await inSandbox("read", await fileAt(path));
 			return read;
 		},
-		// Pi makes the file's folder before it names the file. The helper makes it with the file instead.
 		mkdir: async () => {},
 		writeFile: async (path, content) => {
 			const file = await fileAt(path);
-			await runHelper(await launchToWrite(file, read), Buffer.from(content, "utf-8"), call.signal);
+			await writeFile(file, content);
 		},
 	};
-}
-
-/**
- * What a sandbox must open for writing so that a missing file can be made. Seatbelt can name the first missing path
- * on the way. Bubblewrap opens only what exists, so it gets the folder above that path.
- */
-function openedToCreate(target: string): string {
-	let missing = target;
-	while (!existsSync(dirname(missing))) missing = dirname(missing);
-	return process.platform === "darwin" ? missing : dirname(missing);
 }
 
 /** `path` or the nearest folder above it that is a link, if any is. */

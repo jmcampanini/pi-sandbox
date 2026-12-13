@@ -10,17 +10,6 @@ export function promptMark(text: string): { sha256: string } {
 }
 
 /**
- * The text as one fenced block. T3 Code shows a question through a Markdown renderer, which formats emphasis,
- * links, and paths under the home folder, and it shows a fenced block as written. The fence outgrows any run of
- * backticks in the text, so nothing in it can close the block early.
- */
-export function fencedForT3Code(text: string): string {
-	const longestRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
-	const fence = "`".repeat(Math.max(3, longestRun + 1));
-	return `${fence}text\n${text}\n${fence}`;
-}
-
-/**
  * What a reviewer may read of a session branch: the user's messages, the tool calls, and the tool results.
  * A mark vouches for one user message, the next one after it with exactly its text. A message with no mark
  * of its own is unverified: one an extension sent, one Pi expanded from a skill or a template, and a second

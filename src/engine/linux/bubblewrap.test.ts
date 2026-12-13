@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { chooseProcMount, type PathKind, planBubblewrap, type ProcMount } from "./bubblewrap.ts";
-import type { Policy } from "../policy.ts";
+import type { ResolvedPolicy as Policy } from "../policy.ts";
 
 const BASE = ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--die-with-parent"];
 const POLICY: Policy = { network: true, paths: [], readOnly: [] };
@@ -11,6 +11,17 @@ const kinds =
 		known[path] ?? "missing";
 
 describe("planBubblewrap", () => {
+	it.each(["read", "deny"] as const)("refuses a missing %s lock under a skipped missing parent", (mode) => {
+		const paths = [
+			{ path: "/repo", mode: "write" as const },
+			{ path: "/repo/cache", mode: "read" as const },
+			{ path: "/repo/cache/private", mode, locked: true },
+		];
+		expect(() => planBubblewrap({ ...POLICY, paths }, kinds({ "/repo": "folder" }))).toThrow(
+			"Cannot lock /repo/cache/private",
+		);
+	});
+
 	it("mounts everything read-only and cuts the network", () => {
 		expect(planBubblewrap({ ...POLICY, network: false }, kinds({}))).toEqual({
 			args: [...BASE, "--unshare-net"],

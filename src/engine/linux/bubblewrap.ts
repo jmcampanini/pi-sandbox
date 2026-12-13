@@ -1,5 +1,13 @@
 import { dirname } from "node:path";
-import { isInside, modeAt, type PathRule, type ProtectedPath, type Policy, shallowFirst } from "../policy.ts";
+import {
+	isInside,
+	isProtected,
+	modeAt,
+	type PathRule,
+	type ProtectedPath,
+	type ResolvedPolicy as Policy,
+	shallowFirst,
+} from "../policy.ts";
 
 export type PathKind = "folder" | "file" | "missing";
 
@@ -68,12 +76,25 @@ export function planBubblewrap(
 		}
 	};
 
-	const mount = ({ path, mode }: PathRule): void => {
+	const mount = ({ path, mode, locked }: PathRule): void => {
+		if (locked && mode !== "write" && kindOf(path) === "missing") {
+			let existing = dirname(path);
+			while (existing !== "/" && kindOf(existing) === "missing") existing = dirname(existing);
+			if (modeAt(policy.paths, existing) !== "write") return;
+			if (existing !== dirname(path) || kindOf(existing) !== "folder")
+				throw new Error(`Cannot lock ${path} until its parent exists.`);
+			if (mode === "deny") {
+				args.push("--perms", "0000", "--tmpfs", path, "--remount-ro", path);
+				leftovers.push({ path, kind: "folder" });
+			}
+			return;
+		}
+		if (locked && mode === "read") return;
 		if (mode === "deny") return hide(path);
 		if (OWN_MOUNTS.some((own) => own.path === path)) return;
 		if (proc === "inherited" && mode === "write" && takesInProc(path)) {
 			throw new Error(
-				`${path} cannot be writable in the sandbox on this machine, because that would make /proc writable. The kernel here refuses the sandbox a /proc of its own, so it keeps the host's, read-only. Ask for "full" access if a command must write there.`,
+				`${path} cannot be writable in the sandbox on this machine, because that would make /proc writable. The kernel here refuses the sandbox a /proc of its own, so it keeps the host's, read-only.`,
 			);
 		}
 
@@ -83,6 +104,16 @@ export function planBubblewrap(
 
 	/** Keeps a protected path read-only. A hidden one is left hidden, since binding it would bring its contents back. */
 	const protect = ({ path, placeholder, except }: ProtectedPath): void => {
+		if (
+			ownMounts.some(
+				(own) =>
+					isInside(path, own.path) &&
+					!policy.paths.some(
+						(r) => r.path !== own.path && isInside(r.path, own.path) && isInside(path, r.path) && r.mode !== "deny",
+					),
+			)
+		)
+			return;
 		if (kindOf(path) === "missing") {
 			const creatable = kindOf(dirname(path)) === "folder" && modeAt(policy.paths, dirname(path)) === "write";
 			if (placeholder !== "none" && creatable) {
@@ -97,8 +128,15 @@ export function planBubblewrap(
 		if (modeAt(policy.paths, path) === "deny") return;
 
 		args.push("--ro-bind", path, path);
-		if (except !== undefined) {
-			args.push(modeAt(policy.paths, except) === "write" ? "--bind-try" : "--ro-bind-try", except, except);
+		for (const own of ownMounts) if (isInside(own.path, path)) args.push(own.flag, own.path);
+		if (except !== undefined && modeAt(policy.paths, except) !== "deny") {
+			args.push(
+				modeAt(policy.paths, except) === "write" && !isProtected(except, policy.readOnly)
+					? "--bind-try"
+					: "--ro-bind-try",
+				except,
+				except,
+			);
 		}
 	};
 

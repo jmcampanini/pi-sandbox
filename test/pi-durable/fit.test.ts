@@ -20,31 +20,23 @@ import {
 	ToolTask,
 } from "@earendil-works/pi-durable";
 import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
-import { arr, bool, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Engine, findEngine, inShell, run } from "../../src/engine/index.ts";
+import { type Engine, findEngine, resolvePolicy } from "../../src/engine/index.ts";
 import {
-	approvedLaunch,
-	bashRequest,
+	additionalAccess,
+	execute,
+	run,
 	denialText,
-	newSession,
-	openSandbox,
-	readSettings,
-	type Settings,
-} from "../../src/index.ts";
-import {
-	accessAsked,
-	type Answer,
-	buildStages,
-	humanStage,
+	human,
+	type Stage,
 	type Review,
-	resume,
-	review,
 	type ReviewOf,
-	type StageType,
 	type Waiting,
-} from "../../src/pipeline/index.ts";
-
+	review,
+	resume,
+} from "../../src/index.ts";
+import { type Answer } from "../../src/pipeline/index.ts";
 const context = BACKGROUND_CONTEXT;
 const found = findEngine([process.cwd(), realpathSync(tmpdir())]);
 const noSandbox = "problem" in found;
@@ -52,26 +44,17 @@ const noSandbox = "problem" in found;
 /** How many times each counted stage ran, by its name. */
 const ran = new Map<string, number>();
 
-/** A stage type of the host's own: it counts its runs, and passes unless its settings say it approves. */
-const countedStage: StageType<{ name: string; approves: boolean }> = {
-	type: "counted",
-	fields: ["name", "approves"],
-	read: ({ name, approves }) => ({ name: String(name), approves: approves === true }),
-	build:
-		({ name, approves }) =>
-		(request) => {
-			ran.set(name, (ran.get(name) ?? 0) + 1);
-			return approves
-				? {
-						outcome: "approve",
-						access: accessAsked(request),
-						reason: `${name} approved`,
-					}
-				: { outcome: "pass" };
+function counted(id: string, approves = false): Stage {
+	return {
+		id,
+		onError: "deny",
+		advisory: false,
+		review(request) {
+			ran.set(id, (ran.get(id) ?? 0) + 1);
+			return approves ? { outcome: "approve", access: request.access, reason: id + " approved" } : { outcome: "pass" };
 		},
-};
-const STAGE_TYPES = [humanStage, countedStage];
-
+	};
+}
 /** What whoever shows the question sends back. */
 const Answered = defineSignal({
 	name: "sandbox.answered",
@@ -84,7 +67,7 @@ const parameters = obj({
 	escalation: opt(
 		obj({
 			reason: str(),
-			access: union([oneOf(["full"]), obj({ network: opt(bool()), write: opt(arr(str())), read: opt(arr(str())) })]),
+			access: obj({ network: opt(bool()), write: opt(arr(str())), read: opt(arr(str())) }),
 		}),
 	),
 });
@@ -96,26 +79,29 @@ const keyOf = (waiting: ReviewOf<Waiting>): string => `${waiting.state.stage}-${
  * A `bash` tool as a pi-durable app would write it on the library: it reviews the call, parks on a signal when a
  * stage asks, and runs the command in the sandbox once the review approves it.
  */
-function sandboxedBash(settings: Settings, cwd: string, engine: Engine) {
+function sandboxedBash(stages: Stage[], cwd: string, engine: Engine) {
 	return defineTool<typeof parameters, Review, Review>({
 		name: "bash",
 		description: "Run a shell command in the sandbox",
 		parameters,
 		async execute(args, api, context) {
-			const sandbox = openSandbox(
-				settings,
-				newSession(),
-				{ cwd, home: homedir() },
-				{ protected: [], engine: () => engine },
-			);
-			if ("problem" in sandbox) throw new Error(`Nothing runs: ${sandbox.problem}`);
-			const stages = buildStages(settings.stages, STAGE_TYPES, {});
-
+			const policy = { network: false, paths: [{ path: cwd, mode: "write" as const }] };
+			const where = { cwd, home: homedir() };
 			let reviewed: Review;
 			if (api.checkpoint === undefined) {
-				const escalation = args.escalation;
+				const asked = args.escalation?.access;
+				const access = additionalAccess(
+					resolvePolicy(policy, "sandbox", where),
+					{ read: asked?.read ?? [], write: asked?.write ?? [], network: asked?.network ?? false },
+					engine,
+				);
 				reviewed = await review(
-					bashRequest(sandbox, { callId: api.callId, command: args.command, escalation }),
+					{
+						id: api.callId,
+						action: { kind: "run", command: args.command, cwd },
+						access,
+						...(args.escalation ? { reason: args.escalation.reason } : {}),
+					},
 					stages,
 				);
 			} else {
@@ -143,13 +129,11 @@ function sandboxedBash(settings: Settings, cwd: string, engine: Engine) {
 				};
 			}
 
-			const { launch } = approvedLaunch(sandbox, { ...reviewed, state }, inShell(args.command));
-			try {
-				const { exitCode } = await run(launch, { cwd, onOutput: (data) => api.output(data) });
-				return { isError: exitCode !== 0, details: reviewed };
-			} finally {
-				launch.cleanUp();
-			}
+			const { exitCode } = await execute(policy, { ...reviewed, state }, run(args.command, { cwd }), {
+				engine,
+				onOutput: (data) => api.output(data),
+			});
+			return { isError: exitCode !== 0, details: reviewed };
 		},
 	});
 }
@@ -169,7 +153,6 @@ describe.skipIf(noSandbox)("the library inside a pi-durable harness", () => {
 	beforeEach(() => {
 		ran.clear();
 		project = realpathSync(mkdtempSync(join(tmpdir(), "sandbox-pi-durable-")));
-		// The default sandbox can write to /tmp, so the folder a call must ask for is made outside it.
 		const scratch = join(realpathSync(process.cwd()), ".sandbox");
 		mkdirSync(scratch, { recursive: true });
 		outside = mkdtempSync(join(scratch, "pi-durable-outside-"));
@@ -180,15 +163,14 @@ describe.skipIf(noSandbox)("the library inside a pi-durable harness", () => {
 	});
 
 	/** A harness whose model calls `bash` once with `call` and then answers, over storage that outlives the harness. */
-	function app(stages: unknown[]) {
+	function app(stages: Stage[]) {
 		if ("problem" in found) throw new Error(found.problem);
-		const settings = readSettings({ stages }, { cwd: project, home: homedir() }, { stageTypes: STAGE_TYPES });
 		const results: ToolExecutionResult[] = [];
 		const registry = createRegistry();
 		registry.install(
 			defineExtension({
 				name: "sandbox",
-				tools: [sandboxedBash(settings, project, found)],
+				tools: [sandboxedBash(stages, project, found)],
 				hooks: [
 					hook(ToolTask, {
 						afterTool: (_call, result) => {
@@ -203,7 +185,6 @@ describe.skipIf(noSandbox)("the library inside a pi-durable harness", () => {
 		const faux = fauxProvider();
 		const models = createModels();
 		models.setProvider(faux.provider);
-		// Storage on disk, opened again for each harness, so a second harness has only what the first one stored.
 		const stored = join(project, ".harness");
 		const open = async () => Harness.open(await openNodeJsonlStorage(stored, context), { models, registry }, context);
 
@@ -246,12 +227,7 @@ describe.skipIf(noSandbox)("the library inside a pi-durable harness", () => {
 		command: `echo ran > ${join(outside, "ran.txt")} && cat ${join(outside, "ran.txt")}`,
 		escalation: { reason: "the folder is outside the project", access: { write: [outside] } },
 	});
-	const HUMAN_IN_THE_MIDDLE = [
-		{ id: "before", type: "counted", name: "before" },
-		{ type: "human" },
-		{ id: "after", type: "counted", name: "after", approves: true },
-	];
-
+	const HUMAN_IN_THE_MIDDLE = [counted("before"), human(), counted("after", true)];
 	it("parks a call at a human stage in the middle, keeps the question across a restart, and runs the command once it is approved", async () => {
 		const test = app(HUMAN_IN_THE_MIDDLE);
 		const first = await test.open();

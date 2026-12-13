@@ -1,16 +1,17 @@
 import { type Access, describeAccess } from "../engine/access.ts";
 import { patchBody } from "./patch.ts";
 import {
-	accessAsked,
+	stage,
+	type Stage,
+	type StageOptions,
 	type Answer,
 	type Ask,
 	noteOf,
 	type Outcome,
 	type Question,
-	type Request,
+	type ReviewRequest,
 	type Step,
 } from "./review.ts";
-import type { StageType } from "./stage-types.ts";
 
 /** The most of one piece of text a question holds. */
 export interface TextLimit {
@@ -39,12 +40,12 @@ export const DENY = "deny";
 
 /** Asks a person to approve or deny, showing what earlier stages left. Passes when nobody could be asked. */
 export function reviewWithHuman(
-	request: Request,
+	request: ReviewRequest,
 	steps: readonly Step[],
 	answer: Answer | undefined,
 	limits?: QuestionLimits,
 ): Outcome | Ask {
-	const access = accessAsked(request);
+	const access = request.access;
 	if (answer === undefined) return { outcome: "ask", question: questionAbout(request, access, steps, limits) };
 	if ("unanswered" in answer) {
 		return answer.unanswered === "nobody"
@@ -55,15 +56,14 @@ export function reviewWithHuman(
 	return { outcome: "deny", reason: answer.text?.trim() || "The user denied the request without a note." };
 }
 
-export const humanStage: StageType<null, HumanCall> = {
-	type: "human",
-	fields: [],
-	read: () => null,
-	build: (_settings, call) => (request, steps, answer) => reviewWithHuman(request, steps, answer, call.questionLimits),
-};
+export function human(options: StageOptions & HumanCall = {}): Stage {
+	return stage("human", options, (request, steps, answer) =>
+		reviewWithHuman(request, steps, answer, options.questionLimits),
+	);
+}
 
 function questionAbout(
-	request: Request,
+	request: ReviewRequest,
 	access: Access,
 	steps: readonly Step[],
 	limits: QuestionLimits | undefined,
@@ -71,15 +71,12 @@ function questionAbout(
 	const notes = steps.flatMap((step) => noteOf(step) ?? []);
 	const shown = notes.slice(0, limits?.notes);
 	const hiddenNotes = notes.length - shown.length;
-	const reason = request.tool === "bash" ? request.escalation?.reason : undefined;
+	const reason = request.reason;
 
 	return {
 		prompt: asked(request, access).join("\n"),
 		detail: [
-			clip(
-				request.tool === "bash" ? request.command : request.tool === "read" ? request.path : patchBody(request.patch),
-				limits?.subject,
-			),
+			clip(subject(request), limits?.subject),
 			...(reason === undefined ? [] : ["", `Reason: ${clip(reason, limits?.reason)}`]),
 			...shown.map((note) => clip(note, limits?.note)),
 			...(hiddenNotes > 0 ? [`… ${hiddenNotes} more notes from earlier stages not shown here`] : []),
@@ -93,9 +90,9 @@ function questionAbout(
 }
 
 /** What is asked, on one line, or with each thing on a line of its own when there are several to read through. */
-function asked(request: Request, access: Access): string[] {
-	if (request.tool === "read") return ["Read this file in the default sandbox?"];
-	if (request.tool !== "bash") return [`Let ${request.tool} change this file with ${describeAccess(access)}?`];
+function asked(request: ReviewRequest, access: Access): string[] {
+	if (request.action.kind === "read") return ["Read this file in the default sandbox?"];
+	if (request.action.kind === "write") return [`Write this file with ${describeAccess(access)}?`];
 
 	const extras =
 		typeof access === "string"
@@ -107,6 +104,13 @@ function asked(request: Request, access: Access): string[] {
 				];
 	if (extras.length < 2) return [`Run this command with ${describeAccess(access)}?`];
 	return ["Run this command with the sandbox plus all of this?", ...extras.map((extra) => `  ${extra}`)];
+}
+
+function subject(request: ReviewRequest): string {
+	if (request.action.kind === "run") return request.action.command;
+	if (request.action.kind === "read") return request.action.path;
+	const { path, diff } = request.action;
+	return diff.startsWith("*** Begin Patch\n") ? patchBody(diff) : `${path}\n${diff}`;
 }
 
 /** Cuts text to a limit and says how much it left out. */

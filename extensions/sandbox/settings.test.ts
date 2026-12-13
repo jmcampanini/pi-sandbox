@@ -33,8 +33,8 @@ describe("readSettings", () => {
 			{ spelled: "/tmp", path: realpathSync("/tmp") },
 		],
 		stages: [
-			{ id: "sandbox", type: "sandbox", onError: "deny", advisory: false, own: null },
-			{ id: "human", type: "human", onError: "deny", advisory: false, own: null },
+			{ id: "sandbox", type: "sandbox", onError: "deny", advisory: false },
+			{ id: "human", type: "human", onError: "deny", advisory: false },
 		],
 	};
 
@@ -57,56 +57,40 @@ describe("readSettings", () => {
 		expect(read({ sandbox: { enabled: false } })).toEqual(DEFAULTS);
 	});
 
-	it("accepts the previous sandbox stage name and keeps an explicit id", () => {
-		const stages = [{ id: "local", type: "sandbox-by-default" }, { type: "human" }];
-		expect(read({ sandbox: { stages } }).stages[0]).toMatchObject({ id: "local", type: "sandbox" });
+	it("rejects the old sandbox name, reviewer files, implicit access and full access", () => {
+		for (const entry of [
+			{ type: "sandbox-by-default" },
+			{ type: "model", model: "test/id", files: [] },
+			{ type: "rules", rules: [{ words: ["ls"], outcome: "approve" }] },
+			{ type: "rules", rules: [{ words: ["ls"], outcome: "approve", access: "full" }] },
+		]) {
+			expect(() => read({ sandbox: { stages: [entry] } })).toThrow(/sandbox\.stages/);
+		}
 	});
-
-	it("reads a model stage, with AGENTS.md as the one instruction file unless the stage lists its own", () => {
-		const stages = (stage: object) =>
-			read({ sandbox: { stages: [{ id: "reviewer", type: "model", ...stage }] } }).stages;
-
-		expect(stages({ model: "openai/codex-auto-review" })).toEqual([
-			{
-				id: "reviewer",
-				type: "model",
-				onError: "deny",
-				advisory: false,
-				own: { model: { provider: "openai", id: "codex-auto-review" }, files: ["AGENTS.md"], content: [] },
-			},
-		]);
+	it("reads explicit model content and keeps slashes inside the model id", () => {
 		expect(
-			stages({
-				model: "openrouter/openai/gpt-6-luna",
-				files: [],
-				content: ["My remotes are trusted."],
-				onError: "pass",
-			}),
+			read({ sandbox: { stages: [{ type: "model", model: "openrouter/openai/model", content: ["rule"] }] } }).stages,
 		).toEqual([
 			{
-				id: "reviewer",
 				type: "model",
-				onError: "pass",
+				id: "model",
+				model: { provider: "openrouter", id: "openai/model" },
+				onError: "deny",
 				advisory: false,
-				own: {
-					model: { provider: "openrouter", id: "openai/gpt-6-luna" },
-					files: [],
-					content: ["My remotes are trusted."],
-				},
+				content: ["rule"],
 			},
 		]);
 	});
-
 	it("adds the paths the user names to the defaults, and lets one change a default however it is spelled", () => {
 		const settings = read({
 			sandbox: {
-				paths: {
-					"~/.npm": "write",
-					"../shared": "write",
-					[realpathSync("/tmp")]: "read",
-					"~/.kube": "deny",
-					[join(home, ".kube")]: "deny",
-				},
+				paths: [
+					{ path: "~/.npm", mode: "write" },
+					{ path: "../shared", mode: "write" },
+					{ path: realpathSync("/tmp"), mode: "read" },
+					{ path: "~/.kube", mode: "deny" },
+					{ path: join(home, ".kube"), mode: "deny" },
+				],
 			},
 		});
 
@@ -129,7 +113,7 @@ describe("readSettings", () => {
 	});
 
 	it("takes a folder written with a trailing slash as the folder", () => {
-		expect(read({ sandbox: { paths: { "~/.npm/": "write" } } }).paths.at(-1)).toEqual({
+		expect(read({ sandbox: { paths: [{ path: "~/.npm/", mode: "write" }] } }).paths.at(-1)).toEqual({
 			path: join(home, ".npm"),
 			mode: "write",
 		});
@@ -140,7 +124,10 @@ describe("readSettings", () => {
 		const settings = read(
 			{
 				sandbox: {
-					paths: { "$XDG_CACHE_HOME/${NAME}": "write", "$5 bills": "read" },
+					paths: [
+						{ path: "$XDG_CACHE_HOME/${NAME}", mode: "write" },
+						{ path: "$5 bills", mode: "read" },
+					],
 					stages: [
 						{
 							id: "mine",
@@ -167,7 +154,7 @@ describe("readSettings", () => {
 			{ path: join(cwd, "$5 bills"), mode: "read" },
 		]);
 		expect(settings.stages[0]).toMatchObject({
-			own: [{ access: { write: [join(home, "caches/wheels")], read: [join(home, "caches")] } }],
+			rules: [{ access: { write: [join(home, "caches/wheels")], read: [join(home, "caches")] } }],
 		});
 	});
 
@@ -175,7 +162,11 @@ describe("readSettings", () => {
 		const settings = read(
 			{
 				sandbox: {
-					paths: { "$XDG_CACHE_HOME/pip": "write", $EMPTY: "deny", $constructor: "read" },
+					paths: [
+						{ path: "$XDG_CACHE_HOME/pip", mode: "write" },
+						{ path: "$EMPTY", mode: "deny" },
+						{ path: "$constructor", mode: "read" },
+					],
 					stages: [
 						{
 							id: "mine",
@@ -196,12 +187,12 @@ describe("readSettings", () => {
 			{ spelling: "$EMPTY", mode: "deny", builtIn: false, target: { unset: "EMPTY" } },
 			{ spelling: "$constructor", mode: "read", builtIn: false, target: { unset: "constructor" } },
 		]);
-		expect(settings.stages[0]).toMatchObject({ own: [{ access: { write: [], read: [] } }] });
+		expect(settings.stages[0]).toMatchObject({ rules: [{ access: { write: [], read: [] } }] });
 	});
 
 	it("takes a ~ that a variable's value starts with as a name, so that it never opens the home folder", () => {
 		expect(read({}, { TMPDIR: "~" }).paths.at(-1)).toEqual({ path: join(cwd, "~"), mode: "write" });
-		expect(read({ sandbox: { paths: { "~/$NAME": "deny" } } }, { NAME: "~" }).paths.at(-1)).toEqual({
+		expect(read({ sandbox: { paths: [{ path: "~/$NAME", mode: "deny" }] } }, { NAME: "~" }).paths.at(-1)).toEqual({
 			path: join(home, "~"),
 			mode: "deny",
 		});
@@ -216,7 +207,7 @@ describe("readSettings", () => {
 			`the built-in entry for $TMPDIR leads through the link ${join(home, "temp")}, which a command could point somewhere else; add an entry for ${join(root, "real-temp")} to sandbox.paths to say that this is the place it means`,
 		);
 
-		const vouched = read({ sandbox: { paths: { [join(root, "real-temp")]: "write" } } }, env);
+		const vouched = read({ sandbox: { paths: [{ path: join(root, "real-temp"), mode: "write" }] } }, env);
 		expect(vouched.paths.at(-1)).toEqual({ path: join(root, "real-temp"), mode: "write" });
 	});
 
@@ -246,7 +237,7 @@ describe("readSettings", () => {
 						rules: [
 							{ words: ["gh", "pr", "view"], outcome: "approve", access: { network: true } },
 							{ words: ["npm", "ci"], outcome: "approve", access: { write: ["~/.npm"], read: ["../tokens"] } },
-							{ words: ["git", "push"], outcome: "approve" },
+							{ words: ["git", "push"], outcome: "approve", access: "sandbox" },
 							{ words: ["git", "push", "--force"], outcome: "deny", reason: "Use --force-with-lease." },
 							{ words: ["rm", "-rf", "/"], outcome: "deny" },
 							{ words: ["head"], outcome: "helper" },
@@ -264,21 +255,21 @@ describe("readSettings", () => {
 				type: "rules",
 				onError: "deny",
 				advisory: false,
-				own: [
+				rules: [
 					{ words: ["gh", "pr", "view"], outcome: "approve", access: { network: true, write: [], read: [] } },
 					{
 						words: ["npm", "ci"],
 						outcome: "approve",
 						access: { network: false, write: [join(home, ".npm")], read: [join(root, "tokens")] },
 					},
-					{ words: ["git", "push"], outcome: "approve", access: "full" },
+					{ words: ["git", "push"], outcome: "approve", access: "sandbox" },
 					{ words: ["git", "push", "--force"], outcome: "deny", reason: "Use --force-with-lease." },
 					{ words: ["rm", "-rf", "/"], outcome: "deny" },
 					{ words: ["head"], outcome: "helper" },
 				],
 			},
-			{ id: "sandbox", type: "sandbox", onError: "deny", advisory: false, own: null },
-			{ id: "ask-me", type: "human", onError: "pass", advisory: true, own: null },
+			{ id: "sandbox", type: "sandbox", onError: "deny", advisory: false },
+			{ id: "ask-me", type: "human", onError: "pass", advisory: true },
 		]);
 	});
 
@@ -287,11 +278,11 @@ describe("readSettings", () => {
 	it.each([
 		["a section that is not an object", { sandbox: "on" }, "sandbox must be an object"],
 		["a mistyped setting", { sandbox: { network: "yes" } }, "sandbox.network must be true or false"],
-		["paths that are not an object", { sandbox: { paths: ["~/.npm"] } }, "sandbox.paths must be an object"],
+		["old map syntax", { sandbox: { paths: { ".": "read" } } }, "sandbox.paths must be an array"],
 		[
 			"a path that leads through a link a command could replace",
-			{ sandbox: { paths: { "~/.cache/pip": "write" } } },
-			`sandbox.paths["~/.cache/pip"] leads through the link ${join(home, ".cache")}, which a command could point somewhere else to move this access; name ${join(root, "elsewhere/pip")} instead`,
+			{ sandbox: { paths: [{ path: "~/.cache/pip", mode: "write" }] } },
+			`sandbox.paths[0].path leads through the link ${join(home, ".cache")}, which a command could point somewhere else to move this access; name ${join(root, "elsewhere/pip")} instead`,
 		],
 		[
 			"a rule's path that leads through a link a command could replace",
@@ -300,13 +291,20 @@ describe("readSettings", () => {
 		],
 		[
 			"a path with an access that is none of the three",
-			{ sandbox: { paths: { "~/.npm": "rw" } } },
-			'sandbox.paths["~/.npm"] must be "write", "read", or "deny", and it is "rw"',
+			{ sandbox: { paths: [{ path: "~/.npm", mode: "rw" }] } },
+			'sandbox.paths[0].mode must be "write", "read", or "deny", and it is "rw"',
 		],
 		[
 			"one path spelled two ways with different access",
-			{ sandbox: { paths: { "~/.npm": "write", [join(home, ".npm")]: "deny" } } },
-			`sandbox.paths["~/.npm"] and sandbox.paths["${join(home, ".npm")}"] are both ${join(home, ".npm")}, with different access; keep one`,
+			{
+				sandbox: {
+					paths: [
+						{ path: "~/.npm", mode: "write" },
+						{ path: join(home, ".npm"), mode: "deny" },
+					],
+				},
+			},
+			`sandbox.paths contains conflicting entries for ${join(home, ".npm")}; keep one`,
 		],
 		[
 			"a switch that is not true or false",
@@ -336,7 +334,7 @@ describe("readSettings", () => {
 		[
 			"instruction files on another kind of stage",
 			{ sandbox: { stages: [{ id: "a", type: "rules", files: ["AGENTS.md"] }] } },
-			'sandbox.stages[0].files belongs only on a "model" stage',
+			"sandbox.stages[0].files is not a setting",
 		],
 		[
 			"rules of the user's own that are not a list of strings",
@@ -347,7 +345,7 @@ describe("readSettings", () => {
 		[
 			"a stage that only advises, under the name the setting used to have",
 			{ sandbox: { stages: [{ type: "human", contextOnly: true }] } },
-			"sandbox.stages[0].contextOnly is now called advisory; rename it",
+			"sandbox.stages[0].contextOnly is not a setting",
 		],
 		[
 			"two stages with one id",

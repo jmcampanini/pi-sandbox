@@ -1,12 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import type { Launch } from "./engine.ts";
+import type { Launch, Engine } from "./engine.ts";
+import type { ResolvedPolicy } from "./policy.ts";
 import { RUNTIME } from "./engine.ts";
 
 /**
  * One thing the helper does to one path. `resolve` puts out the file the path leads to, `read` puts out its bytes,
  * and `write` takes the new content on its input and makes the folders on the way to the file.
  */
-export type FileOperation = "resolve" | "access-read" | "read" | "write";
+export type FileOperation = "resolve" | "access-read" | "read" | "write" | "create";
 
 /**
  * The helper's whole program, handed over as text because a file in the project is one a sandboxed command could
@@ -47,7 +48,7 @@ const fileAt = (path) => {
 const run = async () => {
 	if (operation === "resolve") process.stdout.write(fileAt(path));
 	if (operation === "access-read") fs.accessSync(path, fs.constants.R_OK);
-	if (operation === "write") {
+	if (operation === "write" || operation === "create") {
 		const content = await input();
 		const folder = dirname(path);
 		const entered = () => {
@@ -72,10 +73,10 @@ const run = async () => {
 			const message = "ELOOP: a link now stands on the way to " + path + ", so nothing was written. Check where the path leads before writing again.";
 			throw Object.assign(new Error(message), { code: "ELOOP" });
 		}
-		const { O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = fs.constants;
+		const { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_NOFOLLOW } = fs.constants;
 		let descriptor;
 		try {
-			descriptor = fs.openSync(name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o666);
+			descriptor = fs.openSync(name, O_WRONLY | O_CREAT | (operation === "create" ? O_EXCL : O_TRUNC) | O_NOFOLLOW, 0o666);
 		} catch (error) {
 			error.message = error.message.replace("'" + name + "'", () => "'" + path + "'");
 			throw error;
@@ -103,9 +104,16 @@ export function helperProgram(operation: FileOperation, path: string): string[] 
 	return [RUNTIME, "-e", SCRIPT, operation, path];
 }
 
-/** How to run `program` directly, with no sandbox. */
-export function unsandboxed([file, ...args]: string[]): Launch {
-	return { file: file ?? RUNTIME, args, inputs: [], cleanUp: () => {} };
+/** Read-only operations used to resolve targets, match edits and stream a reviewed file. */
+export function sandboxFiles({ engine, policy }: { engine: Engine; policy: ResolvedPolicy }) {
+	return {
+		inspect(operation: Exclude<FileOperation, "write" | "create">, path: string, signal?: AbortSignal) {
+			return runHelper(engine.launch(helperProgram(operation, path), policy), undefined, signal);
+		},
+		stream(path: string, signal?: AbortSignal) {
+			return streamHelper(engine.launch(helperProgram("read", path), policy), signal);
+		},
+	};
 }
 
 interface Running {
@@ -152,7 +160,7 @@ function start(launch: Launch, signal: AbortSignal | undefined): Running {
 }
 
 /** The error the helper reported, with its code, as a file operation in this process would have thrown it. */
-function failure(said: string): Error {
+export function failure(said: string): Error {
 	try {
 		const { code, message } = JSON.parse(said) as { code?: unknown; message?: unknown };
 		if (typeof message === "string") return Object.assign(new Error(message), typeof code === "string" ? { code } : {});
@@ -171,7 +179,7 @@ export async function runHelper(launch: Launch, input?: Buffer, signal?: AbortSi
 }
 
 /** Runs a helper and gives what it puts out as it comes. Leaving the loop early stops the helper. */
-export async function* streamHelper(launch: Launch, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+async function* streamHelper(launch: Launch, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
 	const { child, done } = start(launch, signal);
 	child.stdin?.end();
 	try {

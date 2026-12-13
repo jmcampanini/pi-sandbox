@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolvePolicy } from "../policy.ts";
 import { seatbeltProfile } from "./seatbelt.ts";
 
 const SERVICES =
@@ -14,6 +15,26 @@ const head = (services: string) => [
 ];
 
 describe("seatbeltProfile", () => {
+	it("keeps locked paths restricted below an approved writable parent", () => {
+		const policy = resolvePolicy(
+			{
+				network: false,
+				paths: [
+					{ path: "/repo/private", mode: "deny", locked: true },
+					{ path: "/repo/frozen", mode: "read", locked: true },
+				],
+			},
+			{ write: ["/repo", "/repo/private/key", "/repo/frozen/file"], network: false, read: [] },
+			{ cwd: "/repo", home: "/" },
+		);
+		const profile = seatbeltProfile(policy);
+		expect(profile).toContain('(deny file-read* (subpath "/repo/private"))');
+		expect(profile).not.toContain('(allow file-read* (subpath "/repo/private/key"))');
+		expect(profile).not.toContain('(allow file-write* (subpath "/repo/frozen/file"))');
+		expect(profile.lastIndexOf('(deny file-write* (subpath "/repo/frozen"))')).toBeGreaterThan(
+			profile.indexOf('(allow file-write* (subpath "/repo"))'),
+		);
+	});
 	it("denies the network, every write except the writable paths, and every Mach service except a few", () => {
 		const profile = seatbeltProfile({
 			network: false,

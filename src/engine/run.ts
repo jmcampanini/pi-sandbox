@@ -10,6 +10,7 @@ const running = new Set<number>();
 const killRunning = (): void => running.forEach(killGroup);
 
 export interface RunOptions {
+	stdin?: Uint8Array | undefined;
 	cwd: string;
 	/** The program's whole environment. Left out, it inherits this process's. */
 	env?: NodeJS.ProcessEnv | undefined;
@@ -51,8 +52,9 @@ export async function run(launch: Launch, options: RunOptions): Promise<{ exitCo
 			cwd,
 			detached: true,
 			...(env === undefined ? {} : { env }),
-			stdio: ["ignore", "pipe", "pipe", ...launch.inputs.map(() => "pipe" as const)],
+			stdio: [options.stdin ? "pipe" : "ignore", "pipe", "pipe", ...launch.inputs.map(() => "pipe" as const)],
 		});
+		child.stdin?.on("error", () => {}).end(options.stdin);
 		launch.inputs.forEach((input, index) => {
 			const pipe = child.stdio[3 + index];
 			if (pipe && "end" in pipe) pipe.on("error", () => {}).end(input);

@@ -1,33 +1,18 @@
-import type { Access, SpecificAccess } from "../engine/access.ts";
+import type { Access } from "../engine/access.ts";
+
+export type Action =
+	| { kind: "run"; command: string; cwd: string }
+	| { kind: "read"; path: string }
+	| { kind: "write"; path: string; diff: string };
+
+export type ReviewRequest = { id: string; action: Action; access: Access; reason?: string };
+
+export function actionName({ action }: ReviewRequest): "command" | "read" | "change" {
+	return action.kind === "run" ? "command" : action.kind === "read" ? "read" : "change";
+}
 
 /** A value that survives being stored as JSON and read back. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-
-/** What the model asked for beyond the default sandbox, and why. */
-export type Escalation = {
-	reason: string;
-	access: "full" | SpecificAccess;
-};
-
-/**
- * One tool call waiting for a decision. The host determines the access a file operation needs
- * before review. A read carries only its path, never the file contents.
- */
-export type Request = { id: string; callId: string; cwd: string } & (
-	| { tool: "bash"; command: string; escalation: Escalation | null }
-	| { tool: "read"; path: string; access: "sandbox" }
-	/** `path` is the file with every link resolved, and `patch` is the change in the format of Codex's apply_patch. */
-	| { tool: "write" | "edit"; path: string; patch: string; access: Access }
-);
-
-/** What a request asks for. */
-export function accessAsked(request: Request): Access {
-	return request.tool === "bash" ? (request.escalation?.access ?? "sandbox") : request.access;
-}
-
-export function actionName(request: Request): "command" | "read" | "change" {
-	return request.tool === "bash" ? "command" : request.tool === "read" ? "read" : "change";
-}
 
 /** Something a stage needs answered before it can decide. */
 export type Question = {
@@ -89,7 +74,7 @@ export type Waiting = {
 
 /** A review as far as it has come: its request, every stage that finished, in order, and where it stands. */
 export type ReviewOf<State> = {
-	request: Request;
+	request: ReviewRequest;
 	steps: Step[];
 	state: State;
 };
@@ -98,7 +83,7 @@ export type Review = ReviewOf<Approved> | ReviewOf<Denied> | ReviewOf<Waiting>;
 
 /** `answer` is there only when this stage asked and the review is resuming with what was answered. */
 export type Reviewer = (
-	request: Request,
+	request: ReviewRequest,
 	steps: readonly Step[],
 	answer?: Answer,
 ) => Outcome | Ask | Promise<Outcome | Ask>;
@@ -112,11 +97,17 @@ export type Stage = {
 	review: Reviewer;
 };
 
+export type StageOptions = Partial<Pick<Stage, "id" | "onError" | "advisory">>;
+
+export function stage(name: string, options: StageOptions, review: Reviewer): Stage {
+	return { id: options.id ?? name, onError: options.onError ?? "deny", advisory: options.advisory ?? false, review };
+}
+
 /** `by` of a denial no stage made. */
 export const PIPELINE = "pipeline";
 
 /** Runs the stages in order until one decides or asks. A review no stage decides is denied. */
-export function review(request: Request, stages: readonly Stage[]): Promise<Review> {
+export function review(request: ReviewRequest, stages: readonly Stage[]): Promise<Review> {
 	return runFrom(request, [], stages, 0, undefined);
 }
 
@@ -131,12 +122,14 @@ export function resume(waiting: ReviewOf<Waiting>, answer: Answer, stages: reado
 }
 
 async function runFrom(
-	request: Request,
+	request: ReviewRequest,
 	done: readonly Step[],
 	stages: readonly Stage[],
 	first: number,
 	answer: Answer | undefined,
 ): Promise<Review> {
+	if (new Set(stages.map((stage) => stage.id)).size !== stages.length)
+		throw new Error("Each stage needs a unique ID so questions can be resumed.");
 	const steps = [...done];
 
 	for (const [index, stage] of stages.entries()) {
@@ -183,7 +176,7 @@ async function runFrom(
 /** A stage's outcome. When the stage threw, the outcome stands in for the failure and carries what was thrown. */
 async function outcomeOf(
 	stage: Stage,
-	request: Request,
+	request: ReviewRequest,
 	steps: readonly Step[],
 	answer: Answer | undefined,
 ): Promise<{ outcome: Outcome | Ask; failed: boolean }> {

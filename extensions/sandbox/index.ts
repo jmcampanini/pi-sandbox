@@ -8,61 +8,47 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	getAgentDir,
-	parseArgs,
-	ProjectTrustStore,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { denialText, denyingVerdict, execute, run } from "../../src/index.ts";
+import { whyNotWritable } from "../../src/calls.ts";
 import {
-	bashRequest,
-	denialText,
-	denyingVerdict,
-	keeping,
-	newSession,
-	openSandbox,
-	policyFor,
-	readSettings,
-	type Sandbox,
-	sandboxEnabled,
-	type Session,
-	type Settings,
-	stagesFor,
-	type StartProblem,
-	whyNotWritable,
-} from "../../src/index.ts";
-import {
-	type Access,
 	absolutePath,
 	blockHint,
 	type Engine,
 	findEngine,
-	inShell,
 	isInside,
+	lockedMode,
 	modeAt,
 	type Place,
-	run,
 	RunStopped,
 } from "../../src/engine/index.ts";
 import {
-	DEFAULT_INSTRUCTION_FILE,
-	type ModelSettings,
-	readTrustedFiles,
-	type TrustedFiles,
-} from "../../src/model-reviewer/index.ts";
-import {
-	accessAsked,
 	actionName,
 	type Answer,
 	APPROVE,
+	type Approved,
+	type ReviewOf,
 	type Question,
 	type QuestionLimits,
-	type Request,
+	type ReviewRequest,
 	resume,
 	review,
 } from "../../src/pipeline/index.ts";
+import {
+	bashRequest,
+	checkPins,
+	keeping,
+	newSession,
+	openSandbox,
+	type Sandbox,
+	type Session,
+	type StartProblem,
+} from "./session.ts";
+import { readSettings, sandboxEnabled, type Settings, stagesFor } from "./settings.ts";
 import { type Call, fileTools, progressOn } from "./files.ts";
-import { connectModel, fencedForT3Code, modelProblem, PROMPT_ENTRY, promptMark, sessionEvidence } from "./host.ts";
+import { connectModel, modelProblem, PROMPT_ENTRY, promptMark, sessionEvidence } from "./host.ts";
 import { settingsFileProblem } from "./settings-files.ts";
-import { launchedByT3Code, parentFlags } from "./t3.ts";
 
 /** Custom session entry that records each decision with the context the stages left. */
 export const DECISION_ENTRY = "sandbox-decision";
@@ -93,15 +79,9 @@ const ON_MACOS = process.platform === "darwin";
 
 const SANDBOX_DESCRIPTION = [
 	`Commands run inside a sandbox. Unless the user's settings say otherwise, a sandboxed command has no network access, can write only inside the working directory, the repository's git folder, /tmp, and $TMPDIR, and cannot read the paths those settings hide.`,
-	`To run a command the sandbox would block, send \`escalation\` with a \`reason\` and the \`access\` it needs. Ask for specific access where you can: \`network\`, \`write\` paths, and \`read\` paths${ON_MACOS ? "" : ", where every write path must already exist"}. Ask for "full" only when the command cannot work inside a sandbox at all.`,
-	"The git folder's `config` and `hooks` and the project's `.pi` folder can be written only with \"full\".",
-	...(ON_MACOS
-		? [
-				'`open`, `pbcopy`, `pbpaste`, and an `osascript` script that controls another app fail in the sandbox and need "full" too. Such a script may fail as a syntax error.',
-				'The keychain is closed in the sandbox, so a tool that keeps its login there, such as `gh` or git\'s `osxkeychain` credential helper, is signed out and may call its token invalid or ask for a username: what it can do signed out needs only `network`, and what needs the login needs "full".',
-				'Other system services are closed too, and a program that needs one fails in its own words with no sandbox hint. Two of those failures go away with `network`: an `osascript` scripting addition such as `do shell script` fails as a syntax error, and `codesign -v` or `security verify-cert` can fail as untrusted, as a modified signature, or as `No error.` with a failing exit code. `display notification` is not among them: with `network` it exits 0 and shows nothing, and it needs "full".',
-			]
-		: []),
+	`To run a command the sandbox would block, send \`escalation\` with a \`reason\` and the \`access\` it needs. Ask for specific access where you can: \`network\`, \`write\` paths, and \`read\` paths${ON_MACOS ? "" : ", where every write path must already exist"}.`,
+	"The git folder's hooks and config and the project's .pi folder stay locked read-only.",
+	...(ON_MACOS ? ["The sandbox restricts access to macOS services including the clipboard and Keychain."] : []),
 	"A process a sandboxed command leaves running in the background may be stopped when the command returns, so keep work that must finish in the foreground.",
 	"An escalation is reviewed before the command runs, sometimes by the user. A denial comes back with the reviewer's reason.",
 	"Only the user can switch the sandbox itself, by typing /sandbox off or /sandbox on.",
@@ -116,25 +96,22 @@ const parameters = Type.Object({
 				reason: Type.String({
 					description: "Why the command needs more than the default sandbox. The reviewer reads this.",
 				}),
-				access: Type.Union([
-					Type.Literal("full", { description: "Run with no sandbox" }),
-					Type.Object(
-						{
-							network: Type.Optional(Type.Boolean({ description: "Reach the network" })),
-							write: Type.Optional(
-								Type.Array(Type.String(), {
-									description: ON_MACOS ? "Paths to make writable" : "Existing paths to make writable",
-								}),
-							),
-							read: Type.Optional(
-								Type.Array(Type.String(), {
-									description: "Hidden paths to make readable. A write path does not open a hidden path inside it.",
-								}),
-							),
-						},
-						{ description: "Stay in the sandbox with these additions" },
-					),
-				]),
+				access: Type.Object(
+					{
+						network: Type.Optional(Type.Boolean({ description: "Reach the network" })),
+						write: Type.Optional(
+							Type.Array(Type.String(), {
+								description: ON_MACOS ? "Paths to make writable" : "Existing paths to make writable",
+							}),
+						),
+						read: Type.Optional(
+							Type.Array(Type.String(), {
+								description: "Hidden paths to make readable. A write path does not open a hidden path inside it.",
+							}),
+						),
+					},
+					{ description: "Stay in the sandbox with these additions" },
+				),
 			},
 			{ description: "Ask to run this command with more access than the default sandbox" },
 		),
@@ -143,14 +120,10 @@ const parameters = Type.Object({
 
 export default function sandboxExtension(pi: ExtensionAPI) {
 	const piBash = createBashToolDefinition(process.cwd());
-	const underT3Code = launchedByT3Code(process.env, parentFlags(process.argv.slice(2), process.cwd()));
 	let engine: Engine | { problem: string } | undefined;
 	/** This machine's sandbox, found the first time it is needed. */
 	const findOnce = (writable: readonly string[]): Engine | { problem: string } => (engine ??= findEngine(writable));
 
-	// Pi loads its settings once for each time it loads this extension, so they are read once here as well. What
-	// was wrong then stays wrong until the next /reload, even after a file is fixed on disk, and a path the
-	// settings name keeps the place it led to then, however a command rearranges links afterwards.
 	let loaded: Settings | { problem: string } | undefined;
 	const load = (ctx: { cwd: string; isProjectTrusted(): boolean }): Settings | { problem: string } => {
 		const problem = settingsFileProblem(settingsFiles(ctx));
@@ -167,22 +140,6 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 	const settingsFor = (ctx: { cwd: string; isProjectTrusted(): boolean }): Settings | { problem: string } =>
 		(loaded ??= load(ctx));
 
-	const instructionFiles = new Map<string, TrustedFiles>();
-	const instructionFilesOf = (files: readonly string[], ctx: ExtensionContext): TrustedFiles => {
-		const key = JSON.stringify(files);
-		const known = instructionFiles.get(key);
-		if (known !== undefined) return known;
-		const read = readTrustedFiles(files, placeOf(ctx), () => userTrustsProject(ctx));
-		instructionFiles.set(key, read);
-		return read;
-	};
-	const modelStages = (settings: Settings): ({ id: string } & ModelSettings)[] =>
-		settings.stages.flatMap((stage) =>
-			stage.type === "model" ? [{ id: stage.id, ...(stage.own as ModelSettings) }] : [],
-		);
-
-	// The `enabled` setting and /sandbox move this switch. Every call reads it as the call starts, because Pi can
-	// still be holding the tool it was given before a switch.
 	let on = true;
 
 	/** The paths opened with /sandbox write, /sandbox read, or an approval kept for the session, and the network as /sandbox network switched it. */
@@ -204,6 +161,7 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 	const ready = (ctx: ExtensionContext): Sandbox => {
 		const settings = settingsFor(ctx);
 		if ("problem" in settings) throw new Error(`Nothing runs, because ${settings.problem}`);
+		checkPins(settings, session);
 		const sandbox = open(settings, ctx);
 		if ("problem" in sandbox) {
 			const withoutIt =
@@ -224,19 +182,19 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 	 */
 	const ask = async (
 		question: Question,
-		request: Request,
+		request: ReviewRequest,
 		{ ctx, signal }: Call,
 	): Promise<{ answer: Answer; keep: boolean }> => {
 		if (!ctx.hasUI) return { answer: { unanswered: "nobody" }, keep: false };
 		const dismissedBy = signal === undefined ? {} : { signal };
-		const title = question.detail === undefined ? question.prompt : `${question.prompt}\n\n${question.detail}`;
-		const shown = underT3Code ? fencedForT3Code(title) : title;
+		const shown = question.detail === undefined ? question.prompt : `${question.prompt}\n\n${question.detail}`;
+
 		if (question.choices.length === 0) {
 			const text = await ctx.ui.input(shown, undefined, dismissedBy);
 			return { answer: text === undefined ? { unanswered: "dismissed" } : { text }, keep: false };
 		}
 
-		const access = accessAsked(request);
+		const access = request.access;
 		const namesPaths = typeof access === "object" && access.write.length + access.read.length > 0;
 		const choices = question.choices.flatMap((choice) =>
 			choice.id === APPROVE && namesPaths ? [choice, APPROVE_AND_KEEP] : [choice],
@@ -249,7 +207,6 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 		if (label === undefined) return { answer: { unanswered: "dismissed" }, keep: false };
 		if (label === APPROVE_AND_KEEP.label) return { answer: { choice: APPROVE }, keep: true };
 
-		// T3 Code lets the user type an answer of their own, which is no choice and takes a note as a denial does.
 		const choice = choices.find((offered) => offered.label === label)?.id ?? label;
 		const offered = question.choices.some((known) => known.id === choice);
 		const takesNote = question.note !== undefined && (question.note.with?.includes(choice) ?? true);
@@ -262,17 +219,15 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 	 * Has the stages decide a request and saves the review. Resolves to the access that was approved, with whether
 	 * the user chose to keep its paths for the session, and throws a denial for the model to read.
 	 */
-	const decide = async (request: Request, sandbox: Sandbox, call: Call): Promise<{ access: Access; kept: boolean }> => {
+	const decide = async (
+		request: ReviewRequest,
+		sandbox: Sandbox,
+		call: Call,
+	): Promise<{ approval: ReviewOf<Approved>; kept: boolean }> => {
 		const { ctx, signal, progress } = call;
 		const what = actionName(request);
-		const toDoIt = what === "command" ? "run" : what === "read" ? "read" : "make";
-		const stages = stagesFor(sandbox.settings, {
-			evidence: () => sessionEvidence(ctx.sessionManager.getBranch(), request.callId),
-			trustedFiles: (files) => {
-				const read = instructionFilesOf(files, ctx);
-				if ("problem" in read) throw new Error(read.problem);
-				return read.files;
-			},
+		const stages = stagesFor(sandbox.settings, sandbox.policy, {
+			evidence: () => sessionEvidence(ctx.sessionManager.getBranch(), request.id),
 			connect: (model) => connectModel(ctx, model),
 			progress,
 			cancelled: signal,
@@ -286,21 +241,16 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 			kept = keepPaths;
 			reviewed = await resume({ ...reviewed, state }, answer, stages);
 		}
-		if (signal?.aborted) throw new Error(request.tool === "bash" ? "Command aborted" : "Operation aborted");
-		if ("patch" in request && request.access === "sandbox") {
-			const { patch: _patch, ...summary } = request;
-			pi.appendEntry(DECISION_ENTRY, { ...reviewed, request: summary });
-		} else {
-			pi.appendEntry(DECISION_ENTRY, reviewed);
-		}
-
+		if (signal?.aborted) throw new Error(request.action.kind === "run" ? "Command aborted" : "Operation aborted");
+		pi.appendEntry(DECISION_ENTRY, { requestId: request.id, steps: reviewed.steps, state: reviewed.state });
 		const { state } = reviewed;
-		if (state.is === "approved") return { access: state.access, kept };
+		if (state.is === "approved") return { approval: { ...reviewed, state }, kept };
 		if (state.is === "waiting") throw new Error("The review stopped at a question nobody was asked.");
 
 		const denied = { ...reviewed, state };
 		const verdict = denyingVerdict(denied);
 		if (verdict !== undefined) {
+			const toDoIt = { command: "run", read: "read", change: "make" }[what];
 			const wayPast =
 				verdict.risk_level === "critical"
 					? `Telling the model you approve it does not clear a critical rating. To ${toDoIt} it anyway, turn the sandbox off with /sandbox off.`
@@ -318,9 +268,6 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 		);
 	};
 
-	/** The sandbox as it stands now, with what the session has come to hold since `sandbox` was put together. */
-	const live = (sandbox: Sandbox): Sandbox => ({ ...sandbox, session });
-
 	const sandboxedBash = defineTool({
 		...piBash,
 		description: `${piBash.description} ${SANDBOX_DESCRIPTION}`,
@@ -336,41 +283,40 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 			const sandbox = ready(ctx);
 			const request = bashRequest(sandbox, { callId: toolCallId, command, escalation });
 			const decision = await decide(request, sandbox, { ctx, signal, progress: progressOn(onUpdate) });
-			if (decision.access === "full") {
-				return bashWithoutSandbox(pi, ctx.cwd).execute(toolCallId, call, signal, onUpdate, ctx);
-			}
-			const keptNow = decision.kept && decision.access !== "sandbox" ? decision.access : undefined;
+			const access = decision.approval.state.access;
+			const keptNow = decision.kept && access !== "sandbox" ? access : undefined;
 			if (keptNow !== undefined) keep(keptNow);
 
 			const { shellPath, commandPrefix } = shellOptions(pi);
-			const policy = policyFor(live(sandbox), decision.access);
+			const network = networkOn(sandbox.settings) || (access !== "sandbox" && access.network);
 			const sandboxed = createBashToolDefinition(ctx.cwd, {
 				...(commandPrefix === undefined ? {} : { commandPrefix }),
 				operations: {
 					exec: async (prefixedCommand, cwd, options) => {
-						const launch = sandbox.engine.launch(inShell(prefixedCommand, shellPath), policy);
+						const live = ready(ctx);
 						try {
-							return await run(launch, {
-								cwd,
-								env: options.env,
-								timeout: options.timeout,
-								signal: options.signal,
-								onOutput: options.onData,
-							});
+							return await execute(
+								live.policy,
+								decision.approval,
+								run(prefixedCommand, { cwd, shellPath, env: options.env }),
+								{
+									engine: live.engine,
+									where: live.where,
+									timeout: options.timeout,
+									signal: options.signal,
+									onOutput: options.onData,
+								},
+							);
 						} catch (error) {
-							// Pi's bash tool tells a timeout and a cancelled call by these two messages.
 							if (!(error instanceof RunStopped)) throw error;
 							throw new Error(error.why === "timeout" ? `timeout:${options.timeout}` : "aborted", { cause: error });
-						} finally {
-							launch.cleanUp();
 						}
 					},
 				},
 			});
 			const result = await sandboxed.execute(toolCallId, call, signal, onUpdate, ctx);
 
-			// The switch may have gone off while the command ran, and then there is no escalation to send.
-			const hint = result.isError && on ? blockHint(textOf(result.content), policy) : undefined;
+			const hint = result.isError && on ? blockHint(textOf(result.content), { network }) : undefined;
 			const notes: string[] = [];
 			if (keptNow !== undefined) {
 				notes.push(
@@ -389,19 +335,17 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 	const registerFileTools = fileTools(pi, {
 		on: () => on,
 		ready,
-		policyFor: (sandbox, access) => policyFor(live(sandbox), access),
+
 		approve: async (request, sandbox, call) => {
-			const { access, kept } = await decide(request, sandbox, call);
-			// A file that became a folder during the review would open everything in it, so it is not kept.
+			const { approval, kept } = await decide(request, sandbox, call);
+			const access = approval.state.access;
 			const folder = (path: string) => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 			if (kept && typeof access !== "string" && !access.write.some(folder)) keep(access);
-			return access;
+			return approval;
 		},
 	});
 	registerFileTools(true);
 
-	// While the sandbox is off, the model is shown Pi's own tool: no `escalation`, and nothing about a sandbox.
-	// Both tools run a call the same way, by the switch.
 	const plainBash = defineTool({
 		...piBash,
 		execute: (toolCallId, params, signal, onUpdate, ctx) =>
@@ -421,44 +365,21 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 		showStatus(ctx);
 	};
 
-	// A host can start one loaded copy of the extension more than once. Only the first start reads the setting,
-	// so a later one keeps what the user switched to.
 	let started = false;
 	pi.on("session_start", (_event, ctx) => {
 		const offBySetting = !started && !sandboxEnabled(sandboxSection(pi));
 		switchTo(started ? on : !offBySetting, ctx);
 		started = true;
 
-		// Asked for here even with no screen to show a problem on, so that the settings files are looked at now.
 		const settings = settingsFor(ctx);
-		instructionFiles.clear();
-		const notes: string[] = [];
-		for (const stage of "problem" in settings ? [] : modelStages(settings)) {
-			const read = instructionFilesOf(stage.files, ctx);
-			const failsBecause = (problem: string): void =>
-				tell(ctx, `The ${stage.id} stage will fail every review, because ${problem}.`, "warning");
-			const unusableModel = modelProblem(ctx, stage.model);
-			if (unusableModel !== undefined) failsBecause(unusableModel);
-			if ("problem" in read) {
-				failsBecause(read.problem);
-				continue;
-			}
-			if (read.untrusted.length > 0) {
-				notes.push(
-					`The ${stage.id} stage reviews without these instruction files, because you have not trusted this project:${listed(read.untrusted)}\nTrust the project with /trust, and it reads them from the next /reload or session on.`,
-				);
-			}
-			const misnamed = read.missing.filter((path) => path !== DEFAULT_INSTRUCTION_FILE);
-			if (misnamed.length > 0) {
-				notes.push(
-					`The ${stage.id} stage reviews without these instruction files, because nothing has their name, so check their spelling:${listed(misnamed)}`,
-				);
+		if (!("problem" in settings)) {
+			for (const stage of settings.stages) {
+				if (stage.type !== "model") continue;
+				const problem = modelProblem(ctx, stage.model);
+				if (problem) tell(ctx, `The ${stage.id} stage will fail every review, because ${problem}.`, "warning");
 			}
 		}
-		if (!ctx.hasUI) {
-			if (notes.length > 0) console.error(notes.join("\n"));
-			return;
-		}
+		if (!ctx.hasUI) return;
 		if ("problem" in settings && on) {
 			ctx.ui.notify(`Nothing runs, because ${settings.problem}`, "error");
 		} else if ("problem" in settings) {
@@ -469,14 +390,12 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 				"warning",
 			);
 		}
-		if ("problem" in settings) return;
-		if (notes.length > 0) ctx.ui.notify(notes.join("\n"), "info");
 	});
 
 	pi.on("input", (event, ctx) => {
 		if (event.source === "extension") return;
 		const settings = settingsFor(ctx);
-		if (!("problem" in settings) && modelStages(settings).length > 0) {
+		if (!("problem" in settings) && settings.stages.some((s) => s.type === "model")) {
 			pi.appendEntry(PROMPT_ENTRY, promptMark(event.text));
 		}
 	});
@@ -530,8 +449,13 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 		const row = (mode: string, from: string, path: string, note: string): string =>
 			`${mode.padEnd(5)}  ${from.padEnd(8)}  ${path}${note === "" ? "" : `  (${note})`}`;
 		return `\nPaths:${listed([
-			...settings.entries.map(({ spelling, mode, builtIn, target }) =>
-				row(mode, builtIn ? "built in" : "settings", spelling, "unset" in target ? "not set" : absent(target.path)),
+			...settings.entries.map(({ spelling, mode, locked, builtIn, target }) =>
+				row(
+					mode,
+					builtIn ? "built in" : "settings",
+					spelling,
+					"unset" in target ? "not set" : [absent(target.path), locked ? "locked" : ""].filter(Boolean).join(", "),
+				),
 			),
 			...session.kept.write.map((path) => row("write", "session", path, absent(path))),
 			...session.kept.read.map((path) => row("read", "session", path, absent(path))),
@@ -566,10 +490,12 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 		const path = absolutePath(asked, where);
 		const now = open(settings, ctx);
 		const sandbox = "problem" in now && now.problem === "no-engine" ? undefined : now.engine;
-		const problem = mode === "write" ? whyNotWritable(path, now.bySettings.readOnly, sandbox) : undefined;
-		const reach = modeAt(now.bySettings.paths, path);
+		const problem = mode === "write" ? whyNotWritable(path, now.policy, sandbox) : undefined;
+		const reach = modeAt(now.policy.paths, path);
 		const exists = existsSync(path);
-		if (problem === "protected") {
+		if (lockedMode(now.policy.paths, path) === "deny") {
+			ctx.ui.notify(`${path} is locked and hidden.`, "warning");
+		} else if (problem === "protected") {
 			ctx.ui.notify(
 				`${path} stays read-only in the sandbox whatever is opened. Only a command run with no sandbox can write there.`,
 				"warning",
@@ -625,11 +551,11 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 		} else if (word === network) {
 			ctx.ui.notify(`The network is already ${word} for sandboxed commands.`, "info");
 		} else {
-			const network = word === "on";
-			session = { ...session, network };
-			pi.appendEntry(NETWORK_ENTRY, { on: network });
+			const turnedOn = word === "on";
+			session = { ...session, network: turnedOn };
+			pi.appendEntry(NETWORK_ENTRY, { on: turnedOn });
 			showStatus(ctx);
-			if (network) {
+			if (turnedOn) {
 				ctx.ui.notify(
 					`The network is on for this session. Every sandboxed command can reach it, and nothing asks first. /sandbox network off switches it back, and a restart, /reload, /new, or /resume returns it to what the settings say.${whileOff()}`,
 					"warning",
@@ -646,9 +572,6 @@ export default function sandboxExtension(pi: ExtensionAPI) {
 	pi.registerCommand("sandbox", {
 		description: "Switch the sandbox for bash and the file tools, or open a path or the network, for this session",
 		getArgumentCompletions: (prefix) => {
-			// A command typed in full, with or without a space after it, is offered nothing more, or Enter would
-			// take an offer where it should send the command, and `/sandbox network` would become one that
-			// switches the network.
 			if (COMMAND_WORDS.includes(prefix.trimEnd())) return null;
 			const words = COMMAND_WORDS.filter((word) => word.startsWith(prefix));
 			const takesPath = (word: string): boolean => word === "write" || word === "read";
@@ -735,21 +658,6 @@ export const HOST_PROC =
 function tell(ctx: ExtensionContext, message: string, level: "info" | "warning"): void {
 	if (ctx.hasUI) ctx.ui.notify(message, level);
 	else console.error(message);
-}
-
-/**
- * Whether the user decided to trust this project: Pi saved their yes for it, or they started Pi in it with
- * --approve. Pi's own answer is not enough. It is also yes for a folder that holds nothing needing the
- * decision, such as a fresh clone with only an AGENTS.md, and for a subagent child, which runs in this process
- * with its parent's answer and may be in another folder altogether.
- */
-function userTrustsProject(ctx: { cwd: string; isProjectTrusted(): boolean }): boolean {
-	if (!ctx.isProjectTrusted()) return false;
-	const where = placeOf(ctx);
-	const approvedAtStart =
-		parseArgs(process.argv.slice(2)).projectTrustOverride === true &&
-		isInside(absolutePath(".", where), absolutePath(process.cwd(), where));
-	return approvedAtStart || new ProjectTrustStore(getAgentDir()).get(ctx.cwd) === true;
 }
 
 /** The settings files Pi loads here. It leaves out the project's file until the user trusts the project. */

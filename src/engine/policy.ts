@@ -19,6 +19,7 @@ export type PathMode = "write" | "read" | "deny";
 export interface PathRule {
 	path: string;
 	mode: PathMode;
+	locked?: boolean;
 }
 
 /** A path somebody named, and the place it led to when it was resolved. */
@@ -38,14 +39,9 @@ export interface ProtectedPath {
 	except?: string;
 }
 
-/** What a sandboxed command gets before anything is granted to it. */
-export interface PolicyBase {
-	/** Whether a sandboxed command reaches the network without asking. */
+export interface Policy {
 	network: boolean;
-	/** One rule to a path, each absolute. */
 	paths: readonly PathRule[];
-	/** Folders that stay read-only whatever is granted, such as the one a host keeps its own settings in. A relative one is resolved against the working directory. */
-	protected: readonly string[];
 }
 
 /** A place paths are resolved from. */
@@ -55,7 +51,7 @@ export interface Place {
 }
 
 /** What one sandboxed command may reach, as absolute paths with symlinks resolved. */
-export interface Policy {
+export interface ResolvedPolicy {
 	network: boolean;
 	/** One rule to a path. The deepest rule that holds a path decides, and a path no rule holds can only be read. */
 	paths: PathRule[];
@@ -65,46 +61,61 @@ export interface Policy {
 
 const REACH: Record<PathMode, number> = { deny: 0, read: 1, write: 2 };
 
-/**
- * The policy for one command: git's own folder, then the base, then what `access` grants. A grant only ever
- * adds reach, and it opens a hidden path only by naming that path or one inside it. The paths in `base.paths` and
- * `access` are absolute already, and stay as they were resolved when they were read or asked for.
- */
-export function resolvePolicy(base: PolicyBase, access: "sandbox" | SpecificAccess, where: Place): Policy {
-	const absolute = (path: string): string => absolutePath(path, where);
-
-	const granted = access === "sandbox" ? { network: false, write: [], read: [] } : access;
-	const git = gitPaths(absolute("."));
-	const readOnly: ProtectedPath[] = [
-		...base.protected.map((folder) => ({ path: absolute(folder), placeholder: "folder" as const })),
-		...git.readOnly,
-	];
-
-	const modes = new Map<string, PathMode>(git.write.map((path) => [path, "write"]));
-	for (const rule of base.paths) modes.set(rule.path, rule.mode);
-	for (const mode of ["write", "read"] as const) {
-		for (const path of granted[mode]) {
-			if (REACH[mode] > REACH[modeAt(rulesOf(modes), path)]) modes.set(path, mode);
-		}
+export function lockedMode(rules: readonly PathRule[], path: string): PathMode | undefined {
+	let limit: PathMode | undefined;
+	for (const rule of rules) {
+		if (!rule.locked || !isInside(path, rule.path)) continue;
+		if (limit === undefined || REACH[rule.mode] < REACH[limit]) limit = rule.mode;
 	}
-
-	return {
-		network: base.network || granted.network,
-		paths: rulesOf(modes).map((rule) =>
-			rule.mode === "write" && isProtected(rule.path, readOnly) ? { ...rule, mode: "read" } : rule,
-		),
-		readOnly,
-	};
+	return limit;
 }
 
-function rulesOf(modes: ReadonlyMap<string, PathMode>): PathRule[] {
-	return [...modes].map(([path, mode]) => ({ path, mode }));
+/** Keep nested overrides and grants within all ancestor locks. Only the engine needs mount exceptions. */
+export function resolvePolicy(base: Policy, access: "sandbox" | SpecificAccess, where: Place): ResolvedPolicy {
+	const git = gitPaths(absolutePath(".", where));
+	const readOnly: ProtectedPath[] = [
+		...base.paths
+			.filter((r) => r.locked && r.mode === "read")
+			.map(({ path }) => ({ path, placeholder: "folder" as const })),
+		...git.readOnly,
+	];
+	const rules = new Map<string, PathRule>();
+	const set = (path: string, mode: PathMode, locked?: boolean) => {
+		if (!isAbsolute(path) || resolve(path) !== path)
+			throw new Error(`Expected a normalized absolute path, got ${path}`);
+		const cap = lockedMode(base.paths, path);
+		if (cap !== undefined && REACH[cap] < REACH[mode]) mode = cap;
+		if (mode === "write" && isProtected(path, readOnly)) mode = "read";
+		rules.set(path, { path, mode, ...(locked ? { locked: true } : {}) });
+	};
+	for (const path of git.write) {
+		if (modeAt(base.paths, path) !== "deny") set(path, "write");
+	}
+	for (const rule of base.paths) set(rule.path, rule.mode, rule.locked);
+	if (access !== "sandbox") {
+		for (const mode of ["write", "read"] as const) {
+			for (const path of access[mode]) {
+				const current = modeAt([...rules.values()], path);
+				if (REACH[mode] > REACH[current] || (isInside(path, "/dev") && !rules.has(path)))
+					set(path, REACH[current] > REACH[mode] ? current : mode, rules.get(path)?.locked);
+			}
+		}
+	}
+	const paths = [...rules.values()].filter(
+		({ path }) =>
+			!base.paths.some(
+				(rule) => rule.locked && rule.mode === "deny" && rule.path !== path && isInside(path, rule.path),
+			),
+	);
+	return { network: base.network || (access !== "sandbox" && access.network), paths, readOnly };
 }
 
 /** What the rules let a command do with `path`. */
 export function modeAt(rules: readonly PathRule[], path: string): PathMode {
 	const holding = rules.filter((rule) => isInside(path, rule.path));
-	return shallowFirst(holding).at(-1)?.mode ?? "read";
+	const mode = shallowFirst(holding).at(-1)?.mode ?? "read";
+	const cap = lockedMode(holding, path);
+	return cap !== undefined && REACH[cap] < REACH[mode] ? cap : mode;
 }
 
 /** Entries in the order a sandbox applies them: one for a path comes after every one for a folder above it. */
@@ -202,7 +213,11 @@ function gitPaths(cwd: string): { write: string[]; readOnly: ProtectedPath[] } {
 	for (let folder = cwd; ; folder = dirname(folder)) {
 		const dotGit = join(folder, ".git");
 		const stats = lstatSync(dotGit, { throwIfNoEntry: false });
-		if (stats?.isDirectory()) return { write: [dotGit], readOnly: protectedIn(dotGit) };
+		if (stats?.isDirectory()) {
+			if (folder !== cwd && !lstatSync(join(dotGit, "HEAD"), { throwIfNoEntry: false })?.isFile())
+				return { write: [], readOnly: [] };
+			return { write: [dotGit], readOnly: protectedIn(dotGit) };
+		}
 		if (stats?.isFile()) {
 			const own = linkedWorktreeFolder(dotGit);
 			if (own === undefined) return { write: [], readOnly: [] };

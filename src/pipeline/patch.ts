@@ -28,6 +28,7 @@ export function writePatch(path: string, content: string, replaces: boolean): st
  * A file written with no content has nothing under its name, which reads as a question cut short, so it says so.
  */
 export function patchBody(patch: string): string {
+	if (!patch.startsWith(BEGIN + "\n")) return patch;
 	const [first = "", ...rest] = patch.split("\n").slice(1, -1);
 	const replaced = first.startsWith(DELETE) && rest[0] === ADD + first.slice(DELETE.length);
 	const lines = replaced ? [`*** Replace File: ${first.slice(DELETE.length)}`, ...rest.slice(1)] : [first, ...rest];

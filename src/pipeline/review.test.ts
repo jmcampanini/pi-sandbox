@@ -3,7 +3,7 @@ import {
 	type Answer,
 	type Ask,
 	type Outcome,
-	type Request,
+	type ReviewRequest,
 	resume,
 	review,
 	type ReviewOf,
@@ -12,15 +12,11 @@ import {
 	type Waiting,
 } from "./review.ts";
 
-const REQUEST: Request = {
-	id: "req-1",
-	callId: "call-1",
-	tool: "bash",
-	command: "git push",
-	cwd: "/repo",
-	escalation: null,
+const REQUEST: ReviewRequest = {
+	id: "call-1",
+	action: { kind: "run", command: "git push", cwd: "/repo" },
+	access: "sandbox",
 };
-
 type Reply = Outcome | Ask;
 
 function stage(
@@ -59,11 +55,21 @@ const asker = (id: string, options: Partial<Stage> = {}) =>
 			if (answer === undefined) return { outcome: "ask", question: QUESTION };
 			if ("unanswered" in answer) return { outcome: "pass", reason: "Nobody could be asked." };
 			return answer.choice === "yes"
-				? { outcome: "approve", access: "full", reason: "the user said yes" }
+				? { outcome: "approve", access: "sandbox", reason: "the user said yes" }
 				: { outcome: "deny", reason: answer.text ?? "the user said no" };
 		},
 		options,
 	);
+
+it("rejects ambiguous stage IDs before asking or delivering a saved answer", async () => {
+	const first = asker("reviewer");
+	const other = asker("reviewer");
+	const pending = await waitingAt([first]);
+	await expect(review(REQUEST, [first, other])).rejects.toThrow("unique ID");
+	await expect(resume(pending, { choice: "yes" }, [other, first])).rejects.toThrow("unique ID");
+	expect(first.saw).toHaveLength(1);
+	expect(other.saw).toHaveLength(0);
+});
 
 async function waitingAt(stages: readonly Stage[]): Promise<ReviewOf<Waiting>> {
 	const { state, ...rest } = await review(REQUEST, stages);
@@ -95,12 +101,12 @@ describe("review", () => {
 
 	it("approves with the access the deciding stage gave, and records what that stage left", async () => {
 		const verdict = { risk_level: "low" };
-		const approval = { outcome: "approve", access: "full", reason: "fine", data: verdict } as const;
+		const approval = { outcome: "approve", access: "sandbox", reason: "fine", data: verdict } as const;
 
 		expect(await review(REQUEST, [stage("model", approval)])).toEqual({
 			request: REQUEST,
 			steps: [{ stage: "model", outcome: approval }],
-			state: { is: "approved", by: "model", access: "full", reason: "fine" },
+			state: { is: "approved", by: "model", access: "sandbox", reason: "fine" },
 		});
 	});
 
@@ -115,7 +121,7 @@ describe("review", () => {
 
 		const reviewed = await review(REQUEST, [
 			stage("model", opinion, { advisory: true }),
-			stage("human", { outcome: "approve", access: "full", reason: "approved by user" }),
+			stage("human", { outcome: "approve", access: "sandbox", reason: "approved by user" }),
 		]);
 
 		expect(reviewed.steps[0]).toEqual({ stage: "model", outcome: opinion, advisory: true });
@@ -123,7 +129,7 @@ describe("review", () => {
 	});
 
 	it("denies when a stage fails, and never reaches the stages after it", async () => {
-		const human = stage("human", { outcome: "approve", access: "full", reason: "ok" });
+		const human = stage("human", { outcome: "approve", access: "sandbox", reason: "ok" });
 
 		expect(await review(REQUEST, [stage("model", fails), human])).toEqual({
 			request: REQUEST,
@@ -153,7 +159,7 @@ describe("review", () => {
 	it("records the failure of an advisory stage and keeps going", async () => {
 		const reviewed = await review(REQUEST, [
 			stage("model", fails, { advisory: true }),
-			stage("human", { outcome: "approve", access: "full", reason: "ok" }),
+			stage("human", { outcome: "approve", access: "sandbox", reason: "ok" }),
 		]);
 
 		expect(reviewed.steps[0]).toEqual({
@@ -188,7 +194,7 @@ describe("a review that stops at a question", () => {
 
 		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages);
 
-		expect(reviewed.state).toEqual({ is: "approved", by: "human", access: "full", reason: "the user said yes" });
+		expect(reviewed.state).toEqual({ is: "approved", by: "human", access: "sandbox", reason: "the user said yes" });
 		expect(reviewed.steps.map((step) => step.stage)).toEqual(["rules", "human"]);
 		expect(human.answers).toEqual([undefined, { choice: "yes" }]);
 		expect(before.saw).toHaveLength(1);

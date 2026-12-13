@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { findEngine, inShell } from "./engine.ts";
 import { helperProgram, runHelper } from "./helper.ts";
-import { type Policy, resolvePolicy } from "./policy.ts";
+import { type ResolvedPolicy as Policy, resolvePolicy } from "./policy.ts";
 import { run } from "./run.ts";
 
 const engine = findEngine([process.cwd(), realpathSync(tmpdir())]);
@@ -42,9 +42,10 @@ describe.skipIf(noSandbox)("a launch", () => {
 		resolvePolicy(
 			{
 				network: false,
-				protected: [".host"],
+
 				paths: [
 					{ path: project, mode: "write" },
+					{ path: join(project, ".host"), mode: "read", locked: true },
 					...(extra.deny ?? []).map((denied) => ({ path: denied, mode: "deny" as const })),
 				],
 			},

@@ -1,4 +1,8 @@
-import { isRecord, isStringArray } from "../engine/access.ts";
+import { isRecord } from "../../src/engine/access.ts";
+
+export function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
 
 /**
  * Readers for values out of a settings file. Each throws an error that names the setting by `at`, because a value

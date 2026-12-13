@@ -1,25 +1,81 @@
-import { isRecord } from "./engine/access.ts";
+import { isRecord } from "../../src/engine/access.ts";
 import {
+	type Policy,
 	type PathMode,
 	type PathRule,
 	type PinnedPath,
 	pinPath,
 	type Place,
 	replaceableLink,
-} from "./engine/policy.ts";
-import { modelStage, type ReviewerHost } from "./model-reviewer/model.ts";
-import { type HumanCall, humanStage } from "./pipeline/human.ts";
-import type { Stage } from "./pipeline/review.ts";
-import { rulesStage } from "./pipeline/rules.ts";
-import { sandboxStage } from "./pipeline/sandbox.ts";
-import { type AnyStageType, buildStages, readStages, type StageSettings } from "./pipeline/stage-types.ts";
-import { boolean, object, optional } from "./pipeline/values.ts";
+} from "../../src/engine/policy.ts";
+import { model, type ModelSettings, type ReviewerHost } from "../../src/model-reviewer/index.ts";
+import { human, rules, sandbox, type Rule, type Stage, type HumanCall } from "../../src/pipeline/index.ts";
+import { readModel } from "./read-model.ts";
+import { readRule } from "./read-rule.ts";
+import { array, boolean, object, optional, string, strings } from "./values.ts";
 
-/** What the built-in stage types need from the host for one tool call. */
-export type BuiltInCall = ReviewerHost & HumanCall;
+type StageSettings = Pick<Stage, "id" | "onError" | "advisory"> &
+	({ type: "sandbox" | "human" } | ({ type: "model" } & ModelSettings) | { type: "rules"; rules: Rule[] });
+export type PathReader = (written: string, at: string) => PathEntry["target"];
 
-/** The stage types every host has. A host adds its own after these. */
-export const STAGE_TYPES: readonly AnyStageType<BuiltInCall>[] = [rulesStage, sandboxStage, humanStage, modelStage];
+function readStages(raw: unknown, path: PathReader): StageSettings[] {
+	const ids = new Set<string>();
+	const stages = array(raw, "sandbox.stages");
+	if (!stages.length)
+		throw new Error("sandbox.stages is empty, so nothing could ever be approved; list at least one stage");
+	return stages.map((value, index) => {
+		const at = `sandbox.stages[${index}]`;
+		const s = object(value, at, ["type", "id", "onError", "advisory", "rules", "model", "content"]);
+		const { type, id = type, onError = "deny" } = s;
+		if (type !== "model" && type !== "sandbox" && type !== "human" && type !== "rules")
+			throw new Error(`${at}.type must be "rules", "sandbox", "human", or "model"`);
+		if (typeof id !== "string" || !id) throw new Error(`${at}.id must be a non-empty string`);
+		if (ids.has(id))
+			throw new Error(`sandbox.stages has two stages with the id "${id}"; give one of them an id of its own`);
+		ids.add(id);
+		if (onError !== "deny" && onError !== "pass") throw new Error(`${at}.onError must be "deny" or "pass"`);
+		for (const key of ["rules", "model", "content"]) {
+			const owner = key === "rules" ? "rules" : "model";
+			if (s[key] !== undefined && owner !== type) throw new Error(`${at}.${key} belongs only on a "${owner}" stage`);
+		}
+		const common: Pick<Stage, "id" | "onError" | "advisory"> = {
+			id,
+			onError,
+			advisory: optional(s.advisory, at + ".advisory", boolean) ?? false,
+		};
+		if (type === "model")
+			return {
+				...common,
+				type,
+				model: readModel(s.model, at + ".model"),
+				content: optional(s.content, at + ".content", strings) ?? [],
+			};
+		if (type === "rules")
+			return {
+				...common,
+				type,
+				rules: (optional(s.rules, at + ".rules", array) ?? []).map((rule, i) =>
+					readRule(rule, `${at}.rules[${i}]`, path),
+				),
+			};
+		return { ...common, type };
+	});
+}
+
+export function stagesFor(settings: Settings, policy: Policy, host: ReviewerHost & HumanCall): Stage[] {
+	return settings.stages.map((s) => {
+		switch (s.type) {
+			case "sandbox":
+				return sandbox(s);
+			case "human":
+				return human({ ...s, questionLimits: host.questionLimits });
+			case "rules":
+				return rules({ ...s, policy });
+			case "model":
+				return model({ ...s, host });
+		}
+	});
+}
 
 export interface Settings {
 	/** Whether a sandboxed command reaches the network without asking. */
@@ -38,6 +94,7 @@ export interface Settings {
 export interface PathEntry {
 	spelling: string;
 	mode: PathMode;
+	locked?: boolean;
 	builtIn: boolean;
 	/** Where the entry leads, or the variable it names that is not set, in which case the entry does nothing. */
 	target: { path: string } | { unset: string };
@@ -74,8 +131,6 @@ function expandVariables(path: string, env: NodeJS.ProcessEnv): PathEntry["targe
 }
 
 export interface ReadOptions {
-	/** The stage types settings may name. A host that adds its own lists them after `STAGE_TYPES`. */
-	stageTypes?: readonly AnyStageType[];
 	/** Where `$NAME` in a path is looked up. */
 	env?: NodeJS.ProcessEnv;
 }
@@ -86,7 +141,7 @@ export interface ReadOptions {
  * without a sandbox.
  */
 export function readSettings(raw: unknown, where: Place, options: ReadOptions = {}): Settings {
-	const { stageTypes = STAGE_TYPES, env = process.env } = options;
+	const { env = process.env } = options;
 	const pins: PinnedPath[] = [];
 	const pin: Pin = (path) => {
 		const expanded = expandVariables(path, env);
@@ -112,49 +167,42 @@ export function readSettings(raw: unknown, where: Place, options: ReadOptions = 
 
 	const section = raw === undefined ? {} : object(raw, "sandbox", ["enabled", "network", "paths", "stages"]);
 	if (section.enabled !== undefined) boolean(section.enabled, "sandbox.enabled");
-	const stages = readStages(section.stages ?? DEFAULT_STAGES, stageTypes, { at: "sandbox.stages", path: written });
+	const stages = readStages(section.stages === undefined ? DEFAULT_STAGES : section.stages, written);
 
 	const entries = readPaths(section.paths, pin, written);
-	const modes = new Map<string, PathMode>();
-	for (const { mode, target } of entries) if ("path" in target) modes.set(target.path, mode);
+	const modes = new Map<string, PathRule>();
+	for (const { mode, target, locked } of entries)
+		if ("path" in target) modes.set(target.path, { path: target.path, mode, ...(locked ? { locked: true } : {}) });
 	return {
 		network: optional(section.network, "sandbox.network", boolean) ?? false,
-		paths: [...modes].map(([path, mode]) => ({ path, mode })),
+		paths: [...modes.values()],
 		entries,
 		pins,
 		stages,
 	};
 }
 
-/**
- * The default entries, then the user's. A host that merges several settings files does so key by key before this
- * reads them, so one path spelled two ways with different access can only be reported, never ordered. Nobody can respell
- * a default, so a default that leads through a replaceable link holds only once the user names the place it
- * leads to.
- */
 function readPaths(raw: unknown, pin: Pin, written: Written): PathEntry[] {
-	if (raw !== undefined && !isRecord(raw)) throw new Error("sandbox.paths must be an object");
-
 	const own: PathEntry[] = [];
-	const spelled = new Map<string, { spelling: string; mode: PathMode }>();
-	for (const [spelling, mode] of Object.entries(raw ?? {})) {
-		const at = `sandbox.paths[${JSON.stringify(spelling)}]`;
-		if (mode !== "write" && mode !== "read" && mode !== "deny") {
-			throw new Error(`${at} must be "write", "read", or "deny", and it is ${JSON.stringify(mode)}`);
-		}
-		const target = written(spelling, at);
-		own.push({ spelling, mode, builtIn: false, target });
+	const spelled = new Map<string, PathEntry>();
+	for (const [i, value] of (optional(raw, "sandbox.paths", array) ?? []).entries()) {
+		const at = `sandbox.paths[${i}]`;
+		const entry = object(value, at, ["path", "mode", "locked"]);
+		const spelling = string(entry.path, at + ".path");
+		if (!spelling) throw new Error(at + ".path must not be empty");
+		const { mode } = entry;
+		if (mode !== "write" && mode !== "read" && mode !== "deny")
+			throw new Error(`${at}.mode must be "write", "read", or "deny", and it is ${JSON.stringify(mode)}`);
+		const locked = optional(entry.locked, at + ".locked", boolean);
+		const target = written(spelling, at + ".path");
+		const record: PathEntry = { spelling, mode, builtIn: false, target, ...(locked ? { locked: true } : {}) };
+		own.push(record);
 		if ("unset" in target) continue;
-		const { path } = target;
-		const other = spelled.get(path);
-		if (other !== undefined && other.mode !== mode) {
-			throw new Error(
-				`sandbox.paths[${JSON.stringify(other.spelling)}] and ${at} are both ${path}, with different access; keep one`,
-			);
-		}
-		spelled.set(path, { spelling, mode });
+		const other = spelled.get(target.path);
+		if (other && (other.mode !== mode || other.locked !== record.locked))
+			throw new Error(`sandbox.paths contains conflicting entries for ${target.path}; keep one`);
+		spelled.set(target.path, record);
 	}
-
 	const defaults: PathEntry[] = [];
 	for (const [spelling, mode] of Object.entries(defaultPaths())) {
 		const pinned = pin(spelling);
@@ -186,13 +234,4 @@ function readPaths(raw: unknown, pin: Pin, written: Written): PathEntry[] {
  */
 export function sandboxEnabled(raw: unknown): boolean {
 	return !(isRecord(raw) && raw.enabled === false);
-}
-
-/** The pipeline `settings` describe, for one tool call. `stageTypes` are the ones the settings were read with. */
-export function stagesFor<Call extends BuiltInCall>(
-	settings: Settings,
-	call: Call,
-	stageTypes: readonly AnyStageType<NoInfer<Call>>[] = STAGE_TYPES,
-): Stage[] {
-	return buildStages(settings.stages, stageTypes, call);
 }

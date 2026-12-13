@@ -1,13 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { EvidenceEntry } from "./evidence.ts";
 import { EDIT, ESCALATED, PLAIN } from "../pipeline/fixtures.ts";
-import { type ModelSettings, modelStage, type ReviewerHost, type Verdict } from "./model.ts";
-import type { TrustedFile } from "./policy.ts";
+import { type ModelSettings, model, type ReviewerHost, type Verdict } from "./model.ts";
 import type { ReviewPrompt } from "./prompt.ts";
 
 const REVIEWER: ModelSettings = {
 	model: { provider: "openai", id: "codex-auto-review" },
-	files: ["AGENTS.md"],
 	content: [],
 };
 
@@ -21,12 +19,11 @@ const ALLOW: Verdict = {
 /** A model stage whose model gives `answers` in turn. A function answer is called, so it can throw. */
 function reviewer(
 	answers: (string | (() => string))[],
-	given: { evidence?: EvidenceEntry[]; files?: TrustedFile[]; content?: string[]; cancelled?: AbortSignal } = {},
+	given: { evidence?: EvidenceEntry[]; content?: string[]; cancelled?: AbortSignal } = {},
 ) {
 	const sent: ReviewPrompt[] = [];
 	const host: ReviewerHost = {
 		evidence: () => given.evidence ?? [],
-		trustedFiles: () => given.files ?? [],
 		connect: () => async (prompt) => {
 			sent.push(prompt);
 			const answer = answers[sent.length - 1]!;
@@ -35,7 +32,7 @@ function reviewer(
 		progress: () => {},
 		cancelled: given.cancelled,
 	};
-	const stage = { review: modelStage.build({ ...REVIEWER, content: given.content ?? [] }, host) };
+	const stage = { review: model({ ...REVIEWER, content: given.content ?? [], host }).review };
 	return { stage, sent };
 }
 
@@ -96,10 +93,9 @@ describe("the model stage", () => {
 		expect(await stage.review(ESCALATED, [])).toMatchObject({ outcome: "approve" });
 	});
 
-	it("shows the model the rules, the instruction files, the session, the notes, and the command, in that order", async () => {
+	it("shows the model the rules, the session, the notes, and the command, in that order", async () => {
 		const { stage, sent } = reviewer([JSON.stringify(ALLOW)], {
 			content: ["Repositories under github.com/dev are mine and trusted."],
-			files: [{ path: "/repo/AGENTS.md", text: "Always run the tests before pushing.\n" }],
 			evidence: [
 				{ kind: "user", text: "install the dependencies" },
 				{ kind: "tool-call", tool: "bash", input: '{"command":"npm install"}' },
@@ -111,11 +107,9 @@ describe("the model stage", () => {
 
 		const { system, parts } = sent[0]!;
 		expect(system).toContain(
-			"\n\nAdditional rules from the user:\n- Repositories under github.com/dev are mine and trusted.\n\n# Trusted Instruction Files\n",
+			"Additional rules from the user:\n- Repositories under github.com/dev are mine and trusted.",
 		);
-		expect(system).toContain(
-			'\n<file path="/repo/AGENTS.md">\nAlways run the tests before pushing.\n</file>\n\n# Investigation\n',
-		);
+		expect(system).not.toContain("Trusted Instruction Files");
 		expect(system.startsWith("You are judging one planned coding-agent action.\n")).toBe(true);
 		expect(system.endsWith('  "rationale": string\n}')).toBe(true);
 		expect(parts).toEqual([
@@ -257,12 +251,11 @@ describe("the model stage", () => {
 		const cancel = new AbortController();
 		const host: ReviewerHost = {
 			evidence: () => [],
-			trustedFiles: () => [],
 			progress: () => {},
 			connect: () => () => new Promise<string>(() => {}),
 			cancelled: cancel.signal,
 		};
-		const review = modelStage.build(REVIEWER, host)(ESCALATED, []);
+		const review = model({ ...REVIEWER, host }).review(ESCALATED, []);
 
 		cancel.abort();
 
@@ -289,7 +282,6 @@ describe("the model stage", () => {
 				'    "read": []',
 				"  },",
 				'  "tool": "apply_patch",',
-				'  "cwd": "/repo",',
 				'  "files": [',
 				'    "/repo/vendor/retry.js"',
 				"  ],",
@@ -308,7 +300,7 @@ describe("the model stage", () => {
 	it("refuses a change too long to review whole, before it asks the model", async () => {
 		const { stage, sent } = reviewer([JSON.stringify(ALLOW)]);
 
-		await expect(stage.review({ ...EDIT, patch: "x".repeat(64_001) }, [])).rejects.toThrow(
+		await expect(stage.review({ ...EDIT, action: { ...EDIT.action, diff: "x".repeat(64_001) } }, [])).rejects.toThrow(
 			"the change is 64001 bytes, more than a reviewer reads in one piece (64000 bytes)",
 		);
 		expect(sent).toEqual([]);
@@ -317,9 +309,9 @@ describe("the model stage", () => {
 	it("refuses a command too long to review whole, before it asks the model", async () => {
 		const { stage, sent } = reviewer([JSON.stringify(ALLOW)]);
 
-		await expect(stage.review({ ...ESCALATED, command: `echo ${"x".repeat(64_000)}` }, [])).rejects.toThrow(
-			"the command is 64005 bytes, more than a reviewer reads in one piece (64000 bytes)",
-		);
+		await expect(
+			stage.review({ ...ESCALATED, action: { ...ESCALATED.action, command: `echo ${"x".repeat(64_000)}` } }, []),
+		).rejects.toThrow("the command is 64005 bytes, more than a reviewer reads in one piece (64000 bytes)");
 		expect(sent).toEqual([]);
 	});
 });

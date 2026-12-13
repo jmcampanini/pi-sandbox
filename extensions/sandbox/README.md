@@ -23,7 +23,7 @@ By default a command runs in the sandbox without asking anyone. Inside, a comman
 - can read the whole machine, except the paths you set to `"deny"`
 - can write only to the working directory, `/tmp`, the folder `$TMPDIR` names, and the repository's git folder
 
-The project's `.pi` folder and git's `hooks` and `config` stay read-only, since each can make a later command run outside the sandbox. Only `"full"` access writes there.
+The project's `.pi` folder and git's `hooks` and `config` stay read-only, since each can make a later command run outside the sandbox. A reviewer cannot lift those locks.
 
 When the sandbox blocks a command, the model can send it again with an `escalation`.
 
@@ -34,7 +34,7 @@ When the sandbox blocks a command, the model can send it again with an `escalati
 }
 ```
 
-`access` is `"full"` for no sandbox, or an object with `network`, `write` paths, and `read` paths to unhide. With the default stages you approve or deny each escalation in a prompt, and can keep the paths it names open for the session.
+An escalation stays inside the sandbox. Its `access` is an object with `network`, `write` paths, and `read` paths to unhide. With the default stages you approve or deny each escalation in a prompt, and can keep the paths it names open for the session.
 
 
 ## What the file tools can do
@@ -43,13 +43,15 @@ When the sandbox blocks a command, the model can send it again with an `escalati
 
 - With the default stages, `read` opens a readable file automatically. The stages see the path before the tool reads the contents.
 - The same stages automatically approve `write` and `edit` in writable paths. When a change needs more access, you see the patch and can approve or deny it.
-- Pi matches an edit before review. If the file changes during review, the tool stops and asks the model to read it again. Before writing, the extension rechecks that the approval covers the access the file now needs.
+- Pi matches an edit before review and shows the lines that will actually change. If a file appears while a creation is being reviewed, the write stops. If the file changes during review, the tool stops and asks the model to read it again. Before writing, the extension rechecks that the approval covers the access the file now needs.
 
 ```text
-Let edit change this file with the sandbox plus write /home/me/app/vendor/retry.js?
+Write this file with the sandbox plus write /home/me/app/vendor/retry.js?
 
-*** Update File: /home/me/app/vendor/retry.js
-@@
+/home/me/app/vendor/retry.js
+--- /home/me/app/vendor/retry.js
++++ /home/me/app/vendor/retry.js
+@@ -1 +1 @@
 -delay: 100
 +delay: 250
 
@@ -60,9 +62,7 @@ Let edit change this file with the sandbox plus write /home/me/app/vendor/retry.
 
 Approving opens that file for that call. Keeping it leaves the file open for writing until the session ends, for `bash` as well.
 
-A change to the project's `.pi` folder or to git's `hooks` or `config` asks to run with no sandbox, as a command that writes there must. Once approved, that one file is written with no sandbox.
-
-A path set to `"deny"` cannot be opened by any of the three tools, and nobody is asked. `/sandbox read <path>` or `/sandbox write <path>` opens one for the session. For a file still to be made, name a folder above it that exists.
+A locked read-only target is refused before review. A `deny` path is hidden from file tools. If it is unlocked, you can use `/sandbox read <path>` or `/sandbox write <path>` to open it for the session. For a new file, name an existing parent folder.
 
 Each tool acts on the file its path leads to inside the sandbox. A link that the sandbox cannot follow, such as one inside a hidden folder, leads nowhere for these tools either. A write through a link that leads nowhere the sandbox can follow is refused before anyone is asked, and a write whose path a link changed during its review is refused.
 
@@ -76,7 +76,7 @@ Settings go under a `sandbox` key in `~/.pi/agent/settings.json` or a project's 
   "sandbox": {
     "enabled": true,
     "network": false,
-    "paths": {},
+    "paths": [],
     "stages": [
       { "id": "sandbox", "type": "sandbox" },
       { "id": "human", "type": "human" }
@@ -97,18 +97,27 @@ While the sandbox is on, a wrong setting, including a misspelled key, stops ever
 
 Nothing is hidden by default. Unless you add a `"deny"` entry, a sandboxed command can read every file your user can, including `~/.ssh` and other credentials. The only built-in entries are `"."`, `"/tmp"`, and `"$TMPDIR"`, all set to `"write"`.
 
-Each entry gives a file or folder one of three values.
+Each entry gives a file or folder one of three modes.
 - `"write"` lets a command read and change it.
 - `"read"` lets a command read it and change nothing.
 - `"deny"` hides it.
 
 ```json
-{ "sandbox": { "paths": { "~/.ssh": "deny", "vendor": "read", "vendor/patches": "write" } } }
+{
+  "sandbox": {
+    "paths": [
+      { "path": "~/.ssh", "mode": "deny", "locked": true },
+      { "path": "vendor", "mode": "read" },
+      { "path": "vendor/patches", "mode": "write" }
+    ]
+  }
+}
 ```
 
 - A path no entry covers can be read and not changed. When entries are nested, the deepest one decides, so this example keeps `vendor` read-only except for `vendor/patches`.
-- Entries add to the built-in ones, and a project's entries add to the global ones. To change an entry, name the same path with another value, such as `"/tmp": "read"`.
-- A path may start with `~`, and a relative one is resolved against the working directory. `paths` keys and the `access` paths of a `rules` stage may also use `$NAME` and `${NAME}` environment variables. An entry that names an unset or empty variable is skipped without an error. Variables are not expanded in escalation paths or in paths typed after `/sandbox read` or `/sandbox write`.
+- Set `"locked": true` to cap access to that path and everything below it. A locked `deny` keeps `~/.ssh` hidden even if a rule, approval or session command grants access. A locked `read` prevents writes. Leave a path unlocked if you want to approve exceptions.
+- A project list replaces the global list. Repeat any global locks you want to keep. Entries override built-in rules for the same path, for example `{ "path": "/tmp", "mode": "read" }`.
+- A path may start with `~`, and a relative one is resolved against the working directory. Paths in settings and the `access` paths of a `rules` stage may also use `$NAME` and `${NAME}` environment variables. An entry that names an unset or empty variable is skipped without an error. Variables are not expanded in escalation paths or in paths typed after `/sandbox read` or `/sandbox write`.
 - A path must not lead through a link in a folder you own or can write, since a command could repoint the link. Write the path without it.
 - An entry for a path that does not exist is accepted, and nothing warns about it when a session starts. A misspelled `"deny"` entry therefore hides nothing, so run `/sandbox` after changing `paths` and look for entries marked missing.
 
@@ -119,7 +128,7 @@ A request passes through the stages in order. Each stage approves it with some a
 
 The extension starts one review per valid tool call. Internal operations such as reading a file to match an edit do not start separate reviews. Hidden paths are refused before a file call reaches any stage. To hide a file from sandboxed commands as well, use a `deny` path rule. A veto on the `read` tool alone cannot prevent a shell command from reading the file.
 
-The stage formerly called `sandbox-by-default` is now `sandbox`. Existing settings using the old spelling still load. A stage before `sandbox` can now review ordinary file calls. Without a `sandbox` stage, the other stages decide those calls too.
+A stage before `sandbox` can now review ordinary file calls. Without a `sandbox` stage, the other stages decide those calls too.
 
 | Type | What it does |
 |---|---|
@@ -130,7 +139,7 @@ The stage formerly called `sandbox-by-default` is now `sandbox`. Existing settin
 
 Every stage needs a `type`. Its `id` defaults to the type, and two stages of one type need ids of their own, since no two stages may share one. Each stage also takes `onError` (`"deny"` or `"pass"`, default `"deny"`), which says what a failing stage counts as, and `advisory` (default `false`), which turns the stage's decision into a note for later stages.
 
-The extension records completed reviews as `sandbox-decision` entries. For changes that require no additional access it omits the patch from this record. Pi still has the original tool call.
+Pi records each completed review as a `sandbox-decision` with the tool call ID in `requestId`, the review steps and the final state. The tool call holds the original input. Pi also records changes to the sandbox switch, network and session paths.
 
 
 #### Rules stage
@@ -151,16 +160,18 @@ A rules stage goes in `sandbox.stages`. Put it before `sandbox` when its deny ru
 
 A rule matches any command that starts with its `words`, one shell word to an element. Each rule has one of three outcomes.
 
-- `approve` lets the command run with the rule's `access`, which is `"sandbox"`, `"full"`, or an object with `network`, `write`, and `read`. Without `access` the rule grants `"full"`.
+- `approve` lets the command run with the rule's `access`, which must be explicit. Use `"sandbox"` or an object with `network`, `write` or `read`.
 - `deny` stops the line. `reason` replaces the text the model receives.
 - `helper` marks a command as harmless next to an approved one. A line of helpers alone is not approved.
 
-A line is denied when any command in it matches a deny rule. It is approved when every command matches an approve or helper rule, at least one approves, and the line is plain. Variables, substitutions, globs, redirects to files, subshells, and loops make a line not plain. The whole line gets the access, helpers included, so grant the narrowest access that works.
+A line is denied when any command in it matches a deny rule. It is approved when every command matches an approve or helper rule, at least one approves, and the line is plain. Variables, substitutions, globs, redirects to files, subshells, and loops make a line not plain. For each command, the longest matching approval wins. Ties and compound lines get only the access shared by all winning approvals. A helper contributes no permissions and runs with the whole line's access. If that access falls short of the request, the stage passes it on.
+
+For example, the rules above give `gh pr view 12 | head` network access. If you also approve `git status` with `"sandbox"`, the line `gh pr view 12 && git status` gets no extra access. An explicit network request for that line goes to the next stage.
 
 
 #### Model stage
 
-Before you enable a model stage, check what its provider will receive. Placing it before `sandbox` can send ordinary read paths and full write contents to the provider. A read request includes the path only, but earlier tool results in the session can include file contents. The reviewer also receives the working directory, requested access, any escalation reason, your `content` rules, trusted instruction files, earlier stage notes and recent prompts and tool calls.
+Before you enable a model stage, check what its provider will receive. Placing it before `sandbox` can send ordinary read paths and full write contents to the provider. A read request includes the path only, but earlier tool results in the session can include file contents. For a command the reviewer sees the working directory. It also receives requested access, any escalation reason, your `content` rules, earlier stage notes and recent prompts and tool calls.
 
 Put a model stage after `sandbox` so it reviews escalations only. With the stages below the model decides every escalation, and you are asked only when its review fails and the stage has `"onError": "pass"`. With `"advisory": true` you decide every escalation yourself, with the model's verdict shown.
 
@@ -184,7 +195,6 @@ Put a model stage after `sandbox` so it reviews escalations only. With the stage
 | Setting | Default | Meaning |
 |---|---|---|
 | `model` | required | The reviewing model, written `provider/id`. Pi must know it and hold credentials for its provider. |
-| `files` | `["AGENTS.md"]` | Instruction files the reviewer trusts as your own word. A project's files are read only once you trust the project. |
 | `content` | `[]` | Short rules of your own, added to the reviewer's policy. |
 
 The stage is written for `codex-auto-review`, the model OpenAI's Codex uses for the same job. Pi's model list leaves it out. Add it to `~/.pi/agent/models.json` under the provider that serves it for you, then run `/reload`.
@@ -202,6 +212,11 @@ The stage is written for `codex-auto-review`, the model OpenAI's Codex uses for 
 ```
 
 The reviewer reads your prompts, the session's tool calls and results, and the command with its access and reason. A file change reaches it as the file's path and a patch, with no reason from the model. It never allows a `critical` risk, and allows a `high` one only when your prompts authorize the command. To run a denied command anyway, tell the model you approve it, and the retry is reviewed again. A critical rating or a rule of yours that forbids the command still holds. A review that fails or takes over 90 seconds fails the stage, and `onError` decides what follows.
+
+
+### Migrating older settings
+
+Before reloading, convert the old path map to the list shown above. Rename `sandbox-by-default` to `sandbox` and `contextOnly` to `advisory`. Replace implicit or `"full"` approvals with explicit, scoped access. Remove `files` from model stages and move any trusted reviewer instructions into `content`. The reviewer no longer imports instruction files automatically. Unknown settings stop sandboxed calls.
 
 
 ## Commands
@@ -229,19 +244,6 @@ Paths:
 On macOS a missing path is marked `(missing)`.
 
 
-## T3 Code
-
-The sandbox works in a Pi thread of [T3 Code](https://t3.gg/code). Before you use it there, run the thread in Full access or install the [t3-full-access](https://github.com/jmcampanini/pi-extensions/blob/main/extensions/t3-full-access/README.md) extension. Otherwise a call that can change something, such as every `bash` call, goes through T3 Code's own approval before the sandbox sees it.
-
-- When the human stage asks about a tool call, T3 Code shows the question in one block, with paths and characters such as `*` exactly as the sandbox wrote them, and the choices `Approve`, `Approve, and keep the paths for this session`, and `Deny`. The second approval appears only when there are paths to keep.
-- The question cuts a long command or reason short and says how much it left out.
-- When you deny, a second question asks for an optional note to the model.
-- T3 Code also lets you type your own answer to the first question. An answer that matches a choice exactly counts as that choice. The sandbox counts any other typed answer as a denial and asks for the note.
-- The `/sandbox` commands work from a T3 Code thread.
-- T3 Code stops Pi once a thread has been idle for a couple of minutes and starts it again with your next message. That restart returns the sandbox to what the settings say, so the paths you kept for the session and whatever a `/sandbox` command changed are gone. In a thread that another agent started, Pi restarts for every message.
-- Under Full access T3 Code asks about no tool, so Pi's `grep`, `find`, `ls`, and every other tool outside the sandbox run unguarded.
-
-
 ## Limits
 
 - Pi's `grep`, `find`, and `ls` tools run outside the sandbox. They are off unless you turn them on, and with them on the model can list and search hidden paths.
@@ -252,13 +254,13 @@ The sandbox works in a Pi thread of [T3 Code](https://t3.gg/code). Before you us
 - On Linux the file tools run Pi's own program inside the sandbox, so they fail when a `deny` path holds it.
 - A change too large for a model stage to read whole fails that stage, as an oversized command does.
 - Every command inherits Pi's environment, so a secret held in a variable stays readable.
-- A reviewer can approve an escalation that reads a hidden path. That holds for you, for a model stage, and for an approve rule with `read` access.
+- A reviewer can approve a command escalation that reads an unlocked hidden path. That holds for you, for a model stage, and for an approve rule with `read` access.
 - Deny rules in a `rules` stage are best effort. A command run through `bash -c`, `env`, `xargs`, or a script is not matched.
 - A model stage judges only what it is shown, and text in a tool result can mislead it.
-- On Linux an entry for a missing path is skipped until the path exists, so inside a writable folder a command can create that path and use it freely. On macOS the rule applies regardless. An escalation's `write` path must exist on Linux.
+- On Linux an unlocked entry for a missing path is skipped until the path exists, so inside a writable folder a command can create that path and use it freely. A lock under a writable folder can require a temporary mount point or prevent launch when the parent is missing. On macOS the rule applies regardless. An escalation's `write` path must exist on Linux.
 - On Linux Bubblewrap needs unprivileged user namespaces, which some distributions turn off. Without them every `bash`, `read`, `write`, and `edit` call fails until you run `/sandbox off` or set `"enabled": false`.
-- On Linux a background process a command leaves running is stopped when the command returns. A dev server or watcher that must keep running needs `"full"` access.
-- macOS confinement is weaker than Linux, since Seatbelt allows whatever its profile has no rule for. The profile closes the clipboard, the keychain, `open`, and `osascript` scripts that control other apps, so these need `"full"` access. A tool that keeps its login in the keychain, such as `gh`, runs signed out.
+- On Linux a background process a command leaves running is stopped when the command returns.
+- macOS confinement is weaker than Linux, since Seatbelt allows whatever its profile has no rule for. The profile closes the clipboard, the keychain, `open`, and `osascript` scripts that control other apps. A tool that keeps its login in the keychain, such as `gh`, runs signed out.
 
 Planned work is in [ROADMAP.md](../../ROADMAP.md).
 

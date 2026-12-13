@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { type Policy, shallowFirst } from "../policy.ts";
+import { type ResolvedPolicy as Policy, shallowFirst } from "../policy.ts";
 
 /**
  * The Mach services every sandboxed command may look up: user and group names, group membership, file watching,

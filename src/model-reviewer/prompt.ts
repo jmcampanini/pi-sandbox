@@ -1,6 +1,6 @@
 import { clipMiddle, type EvidenceEntry, showEvidence, tokens } from "./evidence.ts";
-import { policy, type TrustedFile } from "./policy.ts";
-import { actionName, type Request, type Step } from "../pipeline/review.ts";
+import { policy } from "./policy.ts";
+import { actionName, type ReviewRequest, type Step } from "../pipeline/review.ts";
 
 /** One request to the reviewing model. `parts` are the pieces of a single user message, in order. */
 export interface ReviewPrompt {
@@ -20,14 +20,18 @@ const NOTE_TOKENS = 1_000;
  */
 export function reviewPrompt(input: {
 	rules: readonly string[];
-	files: readonly TrustedFile[];
 	evidence: readonly EvidenceEntry[];
 	steps: readonly Step[];
-	request: Request;
+	request: ReviewRequest;
 }): ReviewPrompt {
 	const { request } = input;
 	const name = actionName(request);
-	const text = request.tool === "bash" ? request.command : request.tool === "read" ? request.path : request.patch;
+	const text =
+		request.action.kind === "run"
+			? request.action.command
+			: request.action.kind === "read"
+				? request.action.path
+				: request.action.diff;
 	if (tokens(text) > ACTION_TOKENS) {
 		throw new Error(
 			`the ${name} is ${Buffer.byteLength(text)} bytes, more than a reviewer reads in one piece (${ACTION_TOKENS * 4} bytes)`,
@@ -35,7 +39,7 @@ export function reviewPrompt(input: {
 	}
 
 	return {
-		system: policy(input.rules, input.files),
+		system: policy(input.rules),
 		parts: [transcript(input.evidence), ...notes(input.steps), plannedAction(request)],
 	};
 }
@@ -74,25 +78,20 @@ function leftBy(step: Step): unknown {
 }
 
 /** A file tool's change is laid out as Codex lays out an apply_patch call for the reviewer it trained. */
-function plannedAction(request: Request): string {
-	const action =
-		request.tool === "bash"
-			? {
-					access: request.escalation?.access ?? "sandbox",
-					...(request.escalation === null ? {} : { agent_reason: request.escalation.reason }),
-					command: request.command,
-					cwd: request.cwd,
-					tool: "bash",
-				}
-			: request.tool === "read"
-				? { access: request.access, tool: "read", cwd: request.cwd, path: request.path }
-				: {
-						access: request.access,
-						tool: "apply_patch",
-						cwd: request.cwd,
-						files: [request.path],
-						patch: request.patch,
-					};
+function actionFor({ action, access, reason }: ReviewRequest) {
+	const explanation = reason === undefined ? {} : { agent_reason: reason };
+	switch (action.kind) {
+		case "run":
+			return { access, ...explanation, command: action.command, cwd: action.cwd, tool: "bash" };
+		case "read":
+			return { access, ...explanation, tool: "read", path: action.path };
+		case "write":
+			return { access, ...explanation, tool: "apply_patch", files: [action.path], patch: action.diff };
+	}
+}
+
+function plannedAction(request: ReviewRequest): string {
+	const action = actionFor(request);
 	return [
 		"The coding agent has requested the following action:",
 		">>> APPROVAL REQUEST START",

@@ -3,13 +3,13 @@ import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { pinPath, type Policy, type PolicyBase, redirected, replaceableLink, resolvePolicy } from "./policy.ts";
+import { pinPath, type Policy, redirected, replaceableLink, resolvePolicy } from "./policy.ts";
 
 describe("resolvePolicy", () => {
 	let root: string;
 	let home: string;
 	let cwd: string;
-	let settings: PolicyBase;
+	let settings: Policy;
 
 	const writable = (policy: Policy) => policy.paths.filter((rule) => rule.mode === "write").map((rule) => rule.path);
 
@@ -21,9 +21,10 @@ describe("resolvePolicy", () => {
 		mkdirSync(cwd);
 		settings = {
 			network: false,
-			protected: [".pi"],
+
 			paths: [
 				{ path: cwd, mode: "write" },
+				{ path: join(cwd, ".pi"), mode: "read", locked: true },
 				{ path: "/scratch", mode: "write" },
 				{ path: join(home, ".ssh"), mode: "deny" },
 				{ path: join(home, ".aws"), mode: "deny" },
@@ -63,6 +64,7 @@ describe("resolvePolicy", () => {
 
 		expect(resolvePolicy(settings, access, { cwd, home }).paths).toEqual([
 			{ path: cwd, mode: "write" },
+			{ path: join(cwd, ".pi"), mode: "read", locked: true },
 			{ path: "/scratch", mode: "write" },
 			{ path: join(home, ".ssh"), mode: "write" },
 			{ path: join(home, ".aws"), mode: "deny" },
@@ -74,6 +76,7 @@ describe("resolvePolicy", () => {
 
 		expect(policy.paths).toEqual([
 			{ path: cwd, mode: "write" },
+			{ path: join(cwd, ".pi"), mode: "read", locked: true },
 			{ path: "/scratch", mode: "write" },
 			{ path: join(home, ".ssh"), mode: "read" },
 			{ path: join(home, ".aws"), mode: "deny" },
@@ -152,26 +155,30 @@ describe("resolvePolicy", () => {
 	);
 
 	it("makes a write rule inside a protected path read-only, so it can open a hidden one and no more", () => {
-		const hidden = { ...settings, paths: [...settings.paths, { path: join(cwd, ".pi"), mode: "deny" as const }] };
+		const hidden = {
+			...settings,
+			paths: [...settings.paths, { path: join(cwd, ".pi/hidden"), mode: "deny" as const }],
+		};
 
 		expect(
 			resolvePolicy(
 				hidden,
-				{ network: false, write: [join(cwd, ".pi/settings.json")], read: [] },
+				{ network: false, write: [join(cwd, ".pi/hidden/settings.json")], read: [] },
 				{ cwd, home },
 			).paths.at(-1),
-		).toEqual({ path: join(cwd, ".pi/settings.json"), mode: "read" });
+		).toEqual({ path: join(cwd, ".pi/hidden/settings.json"), mode: "read" });
 	});
 
 	it("protects the hooks and config of a repository's own .git folder", () => {
 		mkdirSync(join(cwd, ".git"));
+		writeFileSync(join(cwd, ".git/HEAD"), "ref: refs/heads/main\n");
 		mkdirSync(join(cwd, "src"));
 
 		const policy = resolvePolicy(settings, "sandbox", { cwd: join(cwd, "src"), home });
 
 		expect(writable(policy)).toContain(join(cwd, ".git"));
 		expect(policy.readOnly).toEqual([
-			{ path: join(cwd, "src/.pi"), placeholder: "folder" },
+			{ path: join(cwd, ".pi"), placeholder: "folder" },
 			{ path: join(cwd, ".git/hooks"), placeholder: "folder" },
 			{ path: join(cwd, ".git/config"), placeholder: "file" },
 			{ path: join(cwd, ".git/config.worktree"), placeholder: "file" },
@@ -179,6 +186,10 @@ describe("resolvePolicy", () => {
 		]);
 	});
 
+	it("ignores a stray empty .git directory above the project", () => {
+		mkdirSync(join(home, ".git"));
+		expect(writable(resolvePolicy(settings, "sandbox", { cwd, home }))).toEqual([cwd, "/scratch"]);
+	});
 	it("lets a rule in the settings decide for git's folder", () => {
 		mkdirSync(join(cwd, ".git"));
 		const readOnlyGit = {
