@@ -127,8 +127,7 @@ const run = async () => {
 		} finally {
 			fs.closeSync(descriptor);
 		}
-	}
-	if (operation === "read") {
+	} else {
 		const descriptor = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
 		const stats = fs.fstatSync(descriptor);
 		const end = stats.isFile() && stats.size > 0 ? { end: stats.size - 1 } : {};

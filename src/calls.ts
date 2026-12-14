@@ -116,13 +116,12 @@ export async function execute(policy: Policy, review: ReviewOf<Approved>, option
 	const access = launchAccess(base, review, engine);
 	const effective = access === "sandbox" ? base : resolvePolicy(policy, access);
 	const atLaunch = new Set(effective.paths.map((rule) => rule.path));
-	for (const { path } of policy.paths) if (!atLaunch.has(path)) checkPath(path);
-	if (access !== "sandbox") {
-		for (const path of [...access.read, ...access.write]) if (!atLaunch.has(path)) checkPath(path);
-	}
+	const granted = access === "sandbox" ? [] : [...access.read, ...access.write];
 	const target =
 		action.kind === "run" ? action.cwd : action.kind === "write" ? openedForWrite(action.path) : action.path;
-	if (!atLaunch.has(target)) checkPath(target);
+	for (const path of [...policy.paths.map((rule) => rule.path), ...granted, target]) {
+		if (!atLaunch.has(path)) checkPath(path);
+	}
 
 	const execution = executionFor(action, options);
 	const launch = engine.launch(execution.argv, effective);
