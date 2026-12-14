@@ -102,12 +102,11 @@ function openedForWrite(file: string): string {
 
 export function writeAccess(policy: ResolvedPolicy, file: string, engine?: Engine): Access {
 	const opened = openedForWrite(file);
-	const mode = modeAt(policy.paths, file);
 	if (lockedMode(policy.paths, file) === "deny") throw new Refused(`${file} is locked and hidden.`);
 	if (isProtected(file, policy.readOnly)) throw new Refused(`${file} is locked read-only in the sandbox.`);
 	if (engine && opensHostProc(opened, engine))
 		throw new Refused(`${file} cannot be written, because the sandbox here keeps the host's /proc read-only.`);
-	if (mode === "write" && modeAt(policy.paths, opened) === "write") return "sandbox";
+	if (modeAt(policy.paths, file) === "write" && modeAt(policy.paths, opened) === "write") return "sandbox";
 	return { network: false, write: [file], read: [] };
 }
 
@@ -116,16 +115,14 @@ function launchAccess(base: ResolvedPolicy, review: ReviewOf<Approved>, engine: 
 	const approved = review.state.access;
 	if (action.kind === "run") return approved;
 	const { kind, path } = action;
-	if (!matchesFileAccess(approved, kind, path))
-		throw new Refused(`${path} needs more access than was approved. Send the change again for review.`);
+	const notApproved = `${path} needs more access than was approved. Send the change again for review.`;
+	if (!matchesFileAccess(approved, kind, path)) throw new Refused(notApproved);
 	const need =
 		kind === "read"
 			? additionalAccess(base, { network: false, read: [path], write: [] }, engine)
 			: writeAccess(base, path, engine);
 	if (need === "sandbox") return need;
-	if (approved === "sandbox") {
-		throw new Refused(`${path} needs more access than was approved. Send the change again for review.`);
-	}
+	if (approved === "sandbox") throw new Refused(notApproved);
 	return kind === "read" ? need : { ...need, write: [openedForWrite(path)] };
 }
 

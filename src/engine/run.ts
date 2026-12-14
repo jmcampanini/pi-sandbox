@@ -68,6 +68,7 @@ export async function run(launch: Launch, options: RunOptions): Promise<{ exitCo
 		let timedOut = false;
 		let exit: { exitCode: number } | undefined;
 		let quiet: NodeJS.Timeout | undefined;
+		let outputFailure: { error: unknown } | undefined;
 		const stop = (): void => {
 			if (pid !== undefined) killGroup(pid);
 		};
@@ -99,7 +100,6 @@ export async function run(launch: Launch, options: RunOptions): Promise<{ exitCo
 			clearTimeout(quiet);
 			quiet = setTimeout(finish, QUIET_AFTER_EXIT_MS);
 		};
-		let outputFailure: { error: unknown } | undefined;
 		const forward = (data: Buffer): void => {
 			if (outputFailure) return;
 			try {
