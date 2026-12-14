@@ -86,7 +86,7 @@ function questionAbout(request: ReviewRequest, steps: readonly Step[], limits: Q
 /** What is asked, on one line, or with each thing on a line of its own when there are several to read through. */
 function asked(request: ReviewRequest): string[] {
 	const { access } = request;
-	if (request.action.kind === "read") return ["Read this file in the default sandbox?"];
+	if (request.action.kind === "read") return [`Read this file with ${describeAccess(access)}?`];
 	if (request.action.kind === "write") return [`Write this file with ${describeAccess(access)}?`];
 
 	const extras =

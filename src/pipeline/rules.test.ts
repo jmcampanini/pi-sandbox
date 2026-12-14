@@ -95,3 +95,15 @@ describe("reviewWithRules", () => {
 		expect(reviewWithRules(RULES, "echo $(git push --force)")).toMatchObject({ outcome: "deny" });
 	});
 });
+
+it.each([
+	["read", false, "write", "/cache", "approve"],
+	["read", true, "write", "/cache", "pass"],
+	["deny", true, "read", "/cache", "pass"],
+	["deny", true, "write", "/cache", "pass"],
+	["read", true, "write", "/cache/private", "pass"],
+] as const)("checks %s (locked %s) for a %s grant on %s", (mode, locked, grant, path, outcome) => {
+	const access = { network: false, write: grant === "write" ? [path] : [], read: grant === "read" ? [path] : [] };
+	const rules: Rule[] = [{ words: ["npm", "install"], outcome: "approve", access }];
+	expect(reviewWithRules(rules, "npm install", access, [{ path: "/cache", mode, locked }])).toMatchObject({ outcome });
+});

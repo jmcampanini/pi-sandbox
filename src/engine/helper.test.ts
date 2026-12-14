@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, expect, it } from "vitest";
-import { helperProgram } from "./helper.ts";
+import { helperProgram, sandboxFiles } from "./helper.ts";
 
 const folders: string[] = [];
 afterEach(() => {
@@ -76,3 +76,16 @@ it.each(["config", "missing"])(
 		expect(readFileSync(join(root, "elsewhere/config"), "utf8")).toBe("theirs\n");
 	},
 );
+
+it("never prepares an unused stream and reports launch failures on first read", async () => {
+	const files = sandboxFiles({
+		engine: {
+			launch() {
+				throw new Error("launch failed");
+			},
+		},
+		policy: { paths: [], readOnly: [], network: false },
+	});
+	await files.stream("/unused").return(undefined);
+	await expect(files.stream("/used").next()).rejects.toThrow("launch failed");
+});

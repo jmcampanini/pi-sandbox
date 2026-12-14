@@ -110,8 +110,8 @@ export function sandboxFiles({ engine, policy }: { engine: Engine; policy: Resol
 		inspect(operation: Exclude<FileOperation, "write" | "create">, path: string, signal?: AbortSignal) {
 			return runHelper(engine.launch(helperProgram(operation, path), policy), undefined, signal);
 		},
-		stream(path: string, signal?: AbortSignal) {
-			return streamHelper(engine.launch(helperProgram("read", path), policy), signal);
+		async *stream(path: string, signal?: AbortSignal) {
+			yield* streamHelper(engine.launch(helperProgram("read", path), policy), signal);
 		},
 	};
 }

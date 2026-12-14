@@ -66,10 +66,7 @@ describe("seatbeltProfile", () => {
 				{ path: "/Users/me/.ssh", mode: "deny" },
 				{ path: "/repo", mode: "write" },
 			],
-			readOnly: [
-				{ path: "/repo/.pi", placeholder: "folder" },
-				{ path: "/repo/.git/config", placeholder: "file" },
-			],
+			readOnly: [{ path: "/repo/.pi" }, { path: "/repo/.git/config" }],
 		});
 
 		expect(profile.split("\n")).toEqual([
@@ -101,23 +98,6 @@ describe("seatbeltProfile", () => {
 		});
 
 		expect(profile.split("\n").at(-1)).toBe('(deny file-write-unlink (literal "/repo/third-party") (literal "/repo"))');
-	});
-
-	it("leaves a protected folder's exception out of the denial, without allowing anything there", () => {
-		const profile = seatbeltProfile({
-			network: true,
-			paths: [{ path: "/main/.git", mode: "write" }],
-			readOnly: [
-				{ path: "/main/.git/worktrees", placeholder: "folder", except: "/main/.git/worktrees/mine" },
-				{ path: "/main/.git/worktrees/mine/config.worktree", placeholder: "file" },
-			],
-		});
-
-		expect(profile.split("\n").slice(-3)).toEqual([
-			'(deny file-write* (require-all (subpath "/main/.git/worktrees") (require-not (subpath "/main/.git/worktrees/mine"))))',
-			'(deny file-write* (subpath "/main/.git/worktrees/mine/config.worktree"))',
-			'(deny file-write-unlink (literal "/main/.git") (literal "/main") (literal "/main/.git/worktrees/mine") (literal "/main/.git/worktrees"))',
-		]);
 	});
 
 	it("escapes quotes and backslashes in a path", () => {

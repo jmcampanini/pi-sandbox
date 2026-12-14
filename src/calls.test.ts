@@ -51,8 +51,7 @@ describe.skipIf("problem" in engine)("execution", () => {
 		const access = { network: false, write: [missing], read: [] };
 		const action = { kind: "run" as const, cwd, command: "echo unexpected > ../sibling.txt" };
 		const decision = { ...approved(access), request: { id: "cmd", action, access } };
-		const result = await execute(base, decision, run(action.command, { cwd }));
-		expect(result.exitCode).not.toBe(0);
+		await expect(execute(base, decision, run(action.command, { cwd }))).rejects.toThrow(missing);
 		expect(existsSync(join(root, "sibling.txt"))).toBe(false);
 	});
 	it("does not turn a sandbox approval or an unrelated grant into write access", async () => {
@@ -110,9 +109,57 @@ describe.skipIf("problem" in engine)("execution", () => {
 		expect(readFileSync(protectedFile, "utf8")).toBe("original");
 		const denied = {
 			...decision,
-			request: { ...decision.request, action: { kind: "read" as const, path: join(hidden, "secret") } },
+			request: {
+				...decision.request,
+				action: { kind: "read" as const, path: join(hidden, "secret") },
+				access: "sandbox" as const,
+			},
+			state: { ...decision.state, access: "sandbox" as const },
 		};
-		await expect(execute(policy, denied, read(denied.request.action.path), { where })).rejects.toThrow("hidden");
+		await expect(execute(policy, denied, read(denied.request.action.path), { where })).rejects.toThrow("locked");
 		expect(modeAt(resolvePolicy(policy, access, where).paths, join(hidden, "secret"))).toBe("deny");
 	});
+
+	it.each(["deny", "read", "write"] as const)(
+		"refuses missing %s policy paths even for unrelated commands",
+		async (mode) => {
+			const action = { kind: "run" as const, command: "touch started", cwd };
+			const decision = { ...approved("sandbox"), request: { id: "missing", action, access: "sandbox" as const } };
+			for (const path of [join(cwd, "absent"), join(cwd, "absent/child")]) {
+				for (const locked of [false, true]) {
+					const policy = { network: false, paths: [...base.paths, { path, mode, locked }] };
+					await expect(execute(policy, decision, run(action.command, { cwd }))).rejects.toThrow(path);
+					expect(existsSync(join(cwd, "started"))).toBe(false);
+					expect(existsSync(path)).toBe(false);
+				}
+			}
+		},
+	);
+	it.each(["read", "write"] as const)(
+		"requires exact approval to %s a hidden file and rechecks locks",
+		async (kind) => {
+			const target = join(root, "private-" + kind);
+			writeFileSync(target, "before");
+			const policy: Policy = { network: false, paths: [{ path: target, mode: "deny" }] };
+			const action = kind === "read" ? { kind, path: target } : { kind, path: target, diff: "+after" };
+			const access = { network: false, read: kind === "read" ? [target] : [], write: kind === "write" ? [target] : [] };
+			const stages = [human()];
+			const pending = await review({ id: kind, action, access }, stages);
+			if (pending.state.is !== "waiting") throw Error("expected question");
+			expect(pending.state.question.prompt).toContain(kind + " " + target);
+			const result = await resume({ ...pending, state: pending.state }, { choice: "approve" }, stages);
+			if (result.state.is !== "approved") throw Error("expected approval");
+			const grant = { ...result, state: result.state };
+			const payload = kind === "read" ? read(target) : write(target, "after");
+			await expect(
+				execute(policy, { ...grant, state: { ...grant.state, access: "sandbox" } }, payload),
+			).rejects.toThrow("approved");
+			const locked: Policy = { network: false, paths: [{ path: target, mode: "deny", locked: true }] };
+			await expect(execute(locked, grant, payload)).rejects.toThrow("locked");
+			const done = await execute(policy, grant, payload);
+			expect(done.exitCode).toBe(0);
+			expect(done.output.toString()).toBe(kind === "read" ? "before" : "");
+			expect(readFileSync(target, "utf8")).toBe(kind === "read" ? "before" : "after");
+		},
+	);
 });
