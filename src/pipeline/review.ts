@@ -1,4 +1,4 @@
-import type { Access } from "../engine/access.ts";
+import { type Access, matchesFileAccess } from "../engine/access.ts";
 
 export type Action =
 	| { kind: "run"; command: string; cwd: string }
@@ -113,11 +113,11 @@ export function review(request: ReviewRequest, stages: readonly Stage[]): Promis
 
 /**
  * Goes on with a review that stopped at a question: the stage that asked gets the answer, and the stages after it
- * follow. When that stage is no longer among `stages`, the review starts over under the stages there are now.
+ * follow. If the asking stage is missing, the caller must decide whether to start a fresh review.
  */
-export function resume(waiting: ReviewOf<Waiting>, answer: Answer, stages: readonly Stage[]): Promise<Review> {
+export async function resume(waiting: ReviewOf<Waiting>, answer: Answer, stages: readonly Stage[]): Promise<Review> {
 	const asked = stages.findIndex((stage) => stage.id === waiting.state.stage);
-	if (asked === -1) return review(waiting.request, stages);
+	if (asked === -1) throw new Error(`Cannot resume review because stage ${waiting.state.stage} is missing.`);
 	return runFrom(waiting.request, waiting.steps, stages, asked, answer);
 }
 
@@ -130,6 +130,9 @@ async function runFrom(
 ): Promise<Review> {
 	if (new Set(stages.map((stage) => stage.id)).size !== stages.length)
 		throw new Error("Each stage needs a unique ID so questions can be resumed.");
+	const { action, access } = request;
+	if (action.kind !== "run" && !matchesFileAccess(access, action.kind, action.path))
+		throw new Error(`A ${action.kind} can request only ${action.kind} access to ${action.path}.`);
 	const steps = [...done];
 
 	for (const [index, stage] of stages.entries()) {

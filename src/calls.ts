@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { type Access, type SpecificAccess } from "./engine/access.ts";
+import { matchesFileAccess, type Access, type SpecificAccess } from "./engine/access.ts";
 import { findEngine, inShell, type Engine } from "./engine/engine.ts";
 import { helperProgram } from "./engine/helper.ts";
 import { takesInProc } from "./engine/linux/bubblewrap.ts";
@@ -64,7 +64,7 @@ export function whyNotWritable(
 	engine?: Engine,
 ): "missing" | "protected" | "host /proc" | undefined {
 	if (isProtected(path, policy.readOnly) || lockedMode(policy.paths, path) === "deny") return "protected";
-	if (process.platform === "linux" && !existsSync(path)) return "missing";
+	if (!existsSync(path)) return "missing";
 	return engine && opensHostProc(path, engine) ? "host /proc" : undefined;
 }
 
@@ -97,17 +97,16 @@ function openedForWrite(file: string): string {
 	if (existsSync(file)) return file;
 	let missing = file;
 	while (!existsSync(dirname(missing))) missing = dirname(missing);
-	return process.platform === "darwin" ? missing : dirname(missing);
+	return dirname(missing);
 }
 
 export function writeAccess(policy: ResolvedPolicy, file: string, engine?: Engine): Access {
 	const opened = openedForWrite(file);
-	const mode = modeAt(policy.paths, file);
-	if (mode === "deny") throw new Refused(`${file} is hidden by the sandbox settings.`);
+	if (lockedMode(policy.paths, file) === "deny") throw new Refused(`${file} is locked and hidden.`);
 	if (isProtected(file, policy.readOnly)) throw new Refused(`${file} is locked read-only in the sandbox.`);
 	if (engine && opensHostProc(opened, engine))
 		throw new Refused(`${file} cannot be written, because the sandbox here keeps the host's /proc read-only.`);
-	if (mode === "write" && modeAt(policy.paths, opened) === "write") return "sandbox";
+	if (modeAt(policy.paths, file) === "write" && modeAt(policy.paths, opened) === "write") return "sandbox";
 	return { network: false, write: [file], read: [] };
 }
 
@@ -115,15 +114,16 @@ function launchAccess(base: ResolvedPolicy, review: ReviewOf<Approved>, engine: 
 	const { action } = review.request;
 	const approved = review.state.access;
 	if (action.kind === "run") return approved;
-	if (modeAt(base.paths, action.path) === "deny")
-		throw new Refused(`${action.path} is hidden by the sandbox settings.`);
-	if (action.kind === "read") return "sandbox";
-	const need = writeAccess(base, action.path, engine);
+	const { kind, path } = action;
+	const notApproved = `${path} needs more access than was approved. Send the change again for review.`;
+	if (!matchesFileAccess(approved, kind, path)) throw new Refused(notApproved);
+	const need =
+		kind === "read"
+			? additionalAccess(base, { network: false, read: [path], write: [] }, engine)
+			: writeAccess(base, path, engine);
 	if (need === "sandbox") return need;
-	if (approved === "sandbox" || !approved.write.includes(action.path)) {
-		throw new Refused(`${action.path} needs more access than was approved. Send the change again for review.`);
-	}
-	return { ...need, write: [openedForWrite(action.path)] };
+	if (approved === "sandbox") throw new Refused(notApproved);
+	return kind === "read" ? need : { ...need, write: [openedForWrite(path)] };
 }
 
 /** Run only an approved call. The caller is responsible for matching the payload to the reviewed action. */
@@ -134,6 +134,7 @@ export async function execute(policy: Policy, review: ReviewOf<Approved>, execut
 	for (const { path } of policy.paths) {
 		if (absolutePath(path, where) !== path)
 			throw new Refused(`Policy path ${path} must be absolute with links resolved.`);
+		if (!existsSync(path)) throw new Refused(`Policy path ${path} does not exist.`);
 	}
 	const base = resolvePolicy(policy, "sandbox", where);
 	const engine = options.engine ?? findEngine(base.paths.filter((r) => r.mode === "write").map((r) => r.path));
@@ -143,6 +144,7 @@ export async function execute(policy: Policy, review: ReviewOf<Approved>, execut
 		for (const path of [...access.read, ...access.write]) {
 			if (absolutePath(path, where) !== path)
 				throw new Refused(`ELOOP: a link now stands on the way to ${path}. Send the request again.`);
+			if (!existsSync(path)) throw new Refused(`Access path ${path} does not exist.`);
 		}
 	}
 	const effective = access === "sandbox" ? base : resolvePolicy(policy, access, where);

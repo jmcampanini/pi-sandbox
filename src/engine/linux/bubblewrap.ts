@@ -1,7 +1,5 @@
-import { dirname } from "node:path";
 import {
 	isInside,
-	isProtected,
 	modeAt,
 	type PathRule,
 	type ProtectedPath,
@@ -13,8 +11,6 @@ export type PathKind = "folder" | "file" | "missing";
 
 export interface BubblewrapPlan {
 	args: string[];
-	/** Mount points Bubblewrap creates on the host for protected paths that did not exist, to remove once the command is done. */
-	leftovers: { path: string; kind: "file" | "folder" }[];
 }
 
 /**
@@ -62,11 +58,11 @@ export function planBubblewrap(
 	const args = ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid"];
 	if (proc === "own") args.push("--proc", "/proc");
 	args.push("--die-with-parent");
-	const leftovers: BubblewrapPlan["leftovers"] = [];
 	if (!policy.network) args.push("--unshare-net");
 
 	const hide = (path: string): void => {
 		const kind = kindOf(path);
+		if (kind === "missing") throw new Error(`Policy path ${path} does not exist.`);
 		if (kind === "file") args.push("--ro-bind", "/dev/null", path);
 		if (kind === "folder") {
 			const holdsOpened = policy.paths.some(
@@ -77,18 +73,6 @@ export function planBubblewrap(
 	};
 
 	const mount = ({ path, mode, locked }: PathRule): void => {
-		if (locked && mode !== "write" && kindOf(path) === "missing") {
-			let existing = dirname(path);
-			while (existing !== "/" && kindOf(existing) === "missing") existing = dirname(existing);
-			if (modeAt(policy.paths, existing) !== "write") return;
-			if (existing !== dirname(path) || kindOf(existing) !== "folder")
-				throw new Error(`Cannot lock ${path} until its parent exists.`);
-			if (mode === "deny") {
-				args.push("--perms", "0000", "--tmpfs", path, "--remount-ro", path);
-				leftovers.push({ path, kind: "folder" });
-			}
-			return;
-		}
 		if (locked && mode === "read") return;
 		if (mode === "deny") return hide(path);
 		if (OWN_MOUNTS.some((own) => own.path === path)) return;
@@ -98,12 +82,12 @@ export function planBubblewrap(
 			);
 		}
 
-		args.push(mode === "write" ? "--bind-try" : "--ro-bind-try", path, path);
+		args.push(mode === "write" ? "--bind" : "--ro-bind", path, path);
 		for (const own of ownMounts) if (isInside(own.path, path)) args.push(own.flag, own.path);
 	};
 
 	/** Keeps a protected path read-only. A hidden one is left hidden, since binding it would bring its contents back. */
-	const protect = ({ path, placeholder, except }: ProtectedPath): void => {
+	const protect = ({ path }: ProtectedPath): void => {
 		if (
 			ownMounts.some(
 				(own) =>
@@ -114,30 +98,10 @@ export function planBubblewrap(
 			)
 		)
 			return;
-		if (kindOf(path) === "missing") {
-			const creatable = kindOf(dirname(path)) === "folder" && modeAt(policy.paths, dirname(path)) === "write";
-			if (placeholder !== "none" && creatable) {
-				// Something empty and read-only in its place, so the command cannot create the path either.
-				args.push(
-					...(placeholder === "folder" ? ["--tmpfs", path, "--remount-ro", path] : ["--ro-bind", "/dev/null", path]),
-				);
-				leftovers.push({ path, kind: placeholder });
-			}
-			return;
-		}
 		if (modeAt(policy.paths, path) === "deny") return;
 
 		args.push("--ro-bind", path, path);
 		for (const own of ownMounts) if (isInside(own.path, path)) args.push(own.flag, own.path);
-		if (except !== undefined && modeAt(policy.paths, except) !== "deny") {
-			args.push(
-				modeAt(policy.paths, except) === "write" && !isProtected(except, policy.readOnly)
-					? "--bind-try"
-					: "--ro-bind-try",
-				except,
-				except,
-			);
-		}
 	};
 
 	const steps = shallowFirst([
@@ -146,5 +110,5 @@ export function planBubblewrap(
 	]);
 	for (const step of steps) step.apply();
 
-	return { args, leftovers };
+	return { args };
 }

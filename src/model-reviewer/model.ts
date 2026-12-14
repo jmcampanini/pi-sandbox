@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import type { Policy } from "../engine/policy.ts";
 import { isRecord } from "../engine/access.ts";
 import {
 	stage,
@@ -58,7 +59,7 @@ const FIRST_PAUSE_MS = 200;
 
 /** Asks a model whether the call may go ahead. Anything short of a whole verdict throws, and the stage's `onError` decides. */
 export async function reviewWithModel(
-	stage: ModelSettings,
+	stage: ModelSettings & { policy: Policy },
 	host: ReviewerHost,
 	request: ReviewRequest,
 	steps: readonly Step[],
@@ -66,6 +67,7 @@ export async function reviewWithModel(
 	const ask = host.connect(stage.model);
 	const prompt = reviewPrompt({
 		rules: stage.content,
+		policy: stage.policy,
 		evidence: host.evidence(),
 		steps,
 		request,
@@ -85,7 +87,7 @@ export async function reviewWithModel(
 	};
 }
 
-export function model(options: StageOptions & ModelSettings & { host: ReviewerHost }): Stage {
+export function model(options: StageOptions & ModelSettings & { host: ReviewerHost; policy: Policy }): Stage {
 	return stage("model", options, (request, steps) => reviewWithModel(options, options.host, request, steps));
 }
 

@@ -24,3 +24,18 @@ describe("run", () => {
 		expect(output.text()).toContain("done\n");
 	});
 });
+
+it("stops the command and rejects with the original output error", async () => {
+	const error = new Error("output failed");
+	let calls = 0;
+	await expect(
+		run(sh("echo output; exec sleep 10"), {
+			cwd: process.cwd(),
+			onOutput() {
+				calls++;
+				throw error;
+			},
+		}),
+	).rejects.toBe(error);
+	expect(calls).toBe(1);
+});

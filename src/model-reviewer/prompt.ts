@@ -1,3 +1,4 @@
+import type { Policy } from "../engine/policy.ts";
 import { clipMiddle, type EvidenceEntry, showEvidence, tokens } from "./evidence.ts";
 import { policy } from "./policy.ts";
 import { actionName, type ReviewRequest, type Step } from "../pipeline/review.ts";
@@ -20,6 +21,7 @@ const NOTE_TOKENS = 1_000;
  */
 export function reviewPrompt(input: {
 	rules: readonly string[];
+	policy: Policy;
 	evidence: readonly EvidenceEntry[];
 	steps: readonly Step[];
 	request: ReviewRequest;
@@ -40,8 +42,17 @@ export function reviewPrompt(input: {
 
 	return {
 		system: policy(input.rules),
-		parts: [transcript(input.evidence), ...notes(input.steps), plannedAction(request)],
+		parts: [transcript(input.evidence), ...notes(input.steps), currentPolicy(input.policy), plannedAction(request)],
 	};
+}
+
+function currentPolicy({ network, paths }: Policy): string {
+	return [
+		">>> CURRENT SANDBOX POLICY START",
+		JSON.stringify({ network, paths: paths.map(({ path, mode, locked }) => ({ path, mode, locked })) }, null, 2),
+		">>> CURRENT SANDBOX POLICY END",
+		"",
+	].join("\n");
 }
 
 function transcript(evidence: readonly EvidenceEntry[]): string {

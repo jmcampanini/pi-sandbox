@@ -48,11 +48,7 @@ export function seatbeltProfile(policy: Policy): string {
 			`(${mode === "deny" ? "deny" : "allow"} file-read* ${subpath(path)})`,
 			`(${mode === "write" ? "allow" : "deny"} file-write* ${subpath(path)})`,
 		]),
-		...policy.readOnly.map(({ path, except }) =>
-			except === undefined
-				? `(deny file-write* ${subpath(path)})`
-				: `(deny file-write* (require-all ${subpath(path)} (require-not ${subpath(except)})))`,
-		),
+		...policy.readOnly.map(({ path }) => `(deny file-write* ${subpath(path)})`),
 		...(held.length > 0
 			? [`(deny file-write-unlink ${held.map((path) => `(literal ${quote(path)})`).join(" ")})`]
 			: []),

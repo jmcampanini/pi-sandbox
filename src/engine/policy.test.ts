@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +9,6 @@ describe("resolvePolicy", () => {
 	let home: string;
 	let cwd: string;
 	let settings: Policy;
-
-	const writable = (policy: Policy) => policy.paths.filter((rule) => rule.mode === "write").map((rule) => rule.path);
 
 	beforeEach(() => {
 		root = realpathSync(mkdtempSync(join(tmpdir(), "sandbox-policy-")));
@@ -40,7 +37,7 @@ describe("resolvePolicy", () => {
 		expect(resolvePolicy(settings, "sandbox", { cwd, home })).toEqual({
 			network: false,
 			paths: settings.paths,
-			readOnly: [{ path: join(cwd, ".pi"), placeholder: "folder" }],
+			readOnly: [{ path: join(cwd, ".pi") }],
 		});
 	});
 
@@ -169,113 +166,27 @@ describe("resolvePolicy", () => {
 		).toEqual({ path: join(cwd, ".pi/hidden/settings.json"), mode: "read" });
 	});
 
-	it("protects the hooks and config of a repository's own .git folder", () => {
-		mkdirSync(join(cwd, ".git"));
-		writeFileSync(join(cwd, ".git/HEAD"), "ref: refs/heads/main\n");
-		mkdirSync(join(cwd, "src"));
-
-		const policy = resolvePolicy(settings, "sandbox", { cwd: join(cwd, "src"), home });
-
-		expect(writable(policy)).toContain(join(cwd, ".git"));
-		expect(policy.readOnly).toEqual([
-			{ path: join(cwd, ".pi"), placeholder: "folder" },
-			{ path: join(cwd, ".git/hooks"), placeholder: "folder" },
-			{ path: join(cwd, ".git/config"), placeholder: "file" },
-			{ path: join(cwd, ".git/config.worktree"), placeholder: "file" },
-			{ path: join(cwd, ".git/worktrees"), placeholder: "folder" },
-		]);
-	});
-
-	it("ignores a stray empty .git directory above the project", () => {
-		mkdirSync(join(home, ".git"));
-		expect(writable(resolvePolicy(settings, "sandbox", { cwd, home }))).toEqual([cwd, "/scratch"]);
-	});
-	it("lets a rule in the settings decide for git's folder", () => {
-		mkdirSync(join(cwd, ".git"));
-		const readOnlyGit = {
-			...settings,
-			paths: [...settings.paths, { path: join(cwd, ".git"), mode: "read" as const }],
-		};
-
-		expect(writable(resolvePolicy(readOnlyGit, "sandbox", { cwd, home }))).toEqual([cwd, "/scratch"]);
-	});
-
-	describe("in a linked worktree", () => {
-		let shared: string;
-		let own: string;
-
-		const gitFolder = (path: string) => {
-			mkdirSync(join(path, "objects"), { recursive: true });
-			writeFileSync(join(path, "HEAD"), "ref: refs/heads/main\n");
-		};
-		const granted = () => writable(resolvePolicy(settings, "sandbox", { cwd, home }));
-		const NOTHING_EXTRA = () => [cwd, "/scratch"];
-
-		beforeEach(() => {
-			shared = join(home, "main/.git");
-			own = join(shared, "worktrees/feature");
-			gitFolder(shared);
-			mkdirSync(own, { recursive: true });
-			writeFileSync(join(own, "gitdir"), `${join(cwd, ".git")}\n`);
-			writeFileSync(join(cwd, ".git"), `gitdir: ${own}\n`);
+	it.each(["checkout", "linked worktree"])("leaves Git permissions to the caller in a %s", (kind) => {
+		const git = join(cwd, ".git");
+		if (kind === "checkout") mkdirSync(git);
+		else {
+			const shared = join(home, "main/.git");
+			const record = join(shared, "worktrees/project");
+			mkdirSync(record, { recursive: true });
+			mkdirSync(join(shared, "objects"));
+			writeFileSync(join(shared, "HEAD"), "ref: refs/heads/main\n");
+			writeFileSync(join(record, "gitdir"), git);
+			writeFileSync(git, `gitdir: ${record}\n`);
+		}
+		expect(resolvePolicy({ network: false, paths: [] }, "sandbox", { cwd, home })).toEqual({
+			network: false,
+			paths: [],
+			readOnly: [],
 		});
-
-		it("makes the shared git folder writable, and protects its hooks, its configs, and the other worktrees' records", () => {
-			const policy = resolvePolicy(settings, "sandbox", { cwd, home });
-
-			expect(writable(policy)).toEqual([shared, cwd, "/scratch"]);
-			expect(policy.readOnly).toEqual([
-				{ path: join(cwd, ".pi"), placeholder: "folder" },
-				{ path: join(shared, "hooks"), placeholder: "folder" },
-				{ path: join(shared, "config"), placeholder: "file" },
-				{ path: join(shared, "config.worktree"), placeholder: "file" },
-				{ path: join(shared, "worktrees"), placeholder: "folder", except: own },
-				{ path: join(own, "config.worktree"), placeholder: "file" },
-			]);
+		expect(resolvePolicy({ network: false, paths: [{ path: cwd, mode: "write" }] }, "sandbox", { cwd, home })).toEqual({
+			network: false,
+			paths: [{ path: cwd, mode: "write" }],
+			readOnly: [],
 		});
-
-		it("grants nothing when the .git file is repointed at a record that does not name this worktree back", () => {
-			const other = join(shared, "worktrees/other");
-			mkdirSync(other);
-			writeFileSync(join(other, "gitdir"), "/somewhere/else/.git\n");
-			writeFileSync(join(cwd, ".git"), `gitdir: ${other}\n`);
-
-			expect(granted()).toEqual(NOTHING_EXTRA());
-		});
-
-		it("grants nothing when the .git file is repointed at a folder that is no worktree record", () => {
-			writeFileSync(join(cwd, ".git"), `gitdir: ${home}\n`);
-
-			expect(granted()).toEqual(NOTHING_EXTRA());
-		});
-
-		it("grants nothing for a record the project made of itself, which would open the folder two levels up", () => {
-			const project = join(home, "worktrees/mine");
-			mkdirSync(project, { recursive: true });
-			writeFileSync(join(project, "gitdir"), `${join(project, ".git")}\n`);
-			writeFileSync(join(project, ".git"), `gitdir: ${project}\n`);
-
-			expect(writable(resolvePolicy(settings, "sandbox", { cwd: project, home }))).toEqual(NOTHING_EXTRA());
-		});
-
-		it("does not read commondir, which a command could rewrite to widen the grant", () => {
-			writeFileSync(join(own, "commondir"), "../../../..\n");
-
-			expect(granted()).toEqual([shared, cwd, "/scratch"]);
-		});
-
-		it("grants nothing, and does not wait, when the record's backlink is a pipe", () => {
-			rmSync(join(own, "gitdir"));
-			execFileSync("mkfifo", [join(own, "gitdir")]);
-
-			expect(granted()).toEqual(NOTHING_EXTRA());
-		});
-	});
-
-	it("grants nothing for a .git that is a symlink", () => {
-		mkdirSync(join(home, "elsewhere"));
-		symlinkSync(join(home, "elsewhere"), join(cwd, ".git"));
-
-		expect(writable(resolvePolicy(settings, "sandbox", { cwd, home }))).toEqual([cwd, "/scratch"]);
 	});
 });

@@ -10,6 +10,13 @@ export type SpecificAccess = {
 /** How a command runs: in the default sandbox or in the sandbox with extras. */
 export type Access = "sandbox" | SpecificAccess;
 
+export function matchesFileAccess(access: Access, kind: "read" | "write", path: string): boolean {
+	return (
+		access === "sandbox" ||
+		(!access.network && access.read.length + access.write.length === 1 && access[kind][0] === path)
+	);
+}
+
 /** A grant opens its own root, but it cannot erase a stricter rule below it. */
 function contains(roots: readonly string[], path: string, mode: "read" | "write", paths: readonly PathRule[]): boolean {
 	return roots.some(

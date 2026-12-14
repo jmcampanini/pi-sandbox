@@ -237,17 +237,28 @@ describe("a review that stops at a question", () => {
 		expect(reviewed.state).toMatchObject({ is: "denied", by: "model" });
 	});
 
-	it("starts over under the stages there are now when the stage that asked is gone", async () => {
+	it("rejects a missing waiting stage without replaying any stage", async () => {
 		const waiting = await waitingAt([stage("rules", { outcome: "pass" }), asker("human")]);
 		const rules = stage("rules", { outcome: "pass" });
-
-		const reviewed = await resume(waiting, { choice: "yes" }, [
-			rules,
-			stage("model", { outcome: "deny", reason: "not allowed" }),
-		]);
-
-		expect(reviewed.state).toMatchObject({ is: "denied", by: "model" });
-		expect(reviewed.steps.map((step) => step.stage)).toEqual(["rules", "model"]);
-		expect(rules.answers).toEqual([undefined]);
+		await expect(resume(waiting, { choice: "yes" }, [rules])).rejects.toThrow(
+			"Cannot resume review because stage human is missing.",
+		);
+		expect(rules.saw).toEqual([]);
 	});
+});
+
+it.each([
+	["read", { network: true, read: ["/file"], write: [] }],
+	["read", { network: false, read: [], write: ["/file"] }],
+	["write", { network: false, read: [], write: ["/other"] }],
+	["write", { network: false, read: ["/other"], write: ["/file"] }],
+] as const)("rejects a mismatched %s escalation before asking a reviewer", async (kind, access) => {
+	const human = asker("human");
+	const request: ReviewRequest = {
+		id: "file",
+		action: { kind, path: "/file", diff: "+" },
+		access: { network: access.network, read: [...access.read], write: [...access.write] },
+	};
+	await expect(review(request, [human])).rejects.toThrow("access");
+	expect(human.saw).toEqual([]);
 });

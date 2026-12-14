@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { chooseProcMount, type PathKind, planBubblewrap, type ProcMount } from "./linux/bubblewrap.ts";
 import { isInside, type ProtectedPath, type ResolvedPolicy as Policy } from "./policy.ts";
@@ -13,7 +13,7 @@ const SEATBELT = "/usr/bin/sandbox-exec";
  * sandbox, so no write grant lets a command replace what a later helper would run as.
  */
 export const RUNTIME = realpathSync(process.execPath);
-const KEPT_RUNTIME: ProtectedPath = { path: RUNTIME, placeholder: "none" };
+const KEPT_RUNTIME: ProtectedPath = { path: RUNTIME };
 
 /** A program to start directly, with no shell in between, that runs another program inside the sandbox. */
 export interface Launch {
@@ -41,12 +41,15 @@ export function findEngine(writable: readonly string[]): Engine | { problem: str
 		if (kindOf(SEATBELT) !== "file")
 			return { problem: `${SEATBELT} is missing, and macOS commands are sandboxed with it.` };
 		return {
-			launch: (argv, policy) => ({
-				file: SEATBELT,
-				args: ["-p", seatbeltProfile({ ...policy, readOnly: [...policy.readOnly, KEPT_RUNTIME] }), ...argv],
-				inputs: [],
-				cleanUp: () => {},
-			}),
+			launch: (argv, policy) => {
+				checkPaths(policy);
+				return {
+					file: SEATBELT,
+					args: ["-p", seatbeltProfile({ ...policy, readOnly: [...policy.readOnly, KEPT_RUNTIME] }), ...argv],
+					inputs: [],
+					cleanUp: () => {},
+				};
+			},
 		};
 	}
 	if (process.platform !== "linux")
@@ -66,11 +69,7 @@ export function findEngine(writable: readonly string[]): Engine | { problem: str
 	}
 	// Bubblewrap itself stays read-only in every sandbox, so no write grant lets a command replace it.
 	const plan = (policy: Policy, proc: ProcMount) =>
-		planBubblewrap(
-			{ ...policy, readOnly: [...policy.readOnly, { path: bubblewrap, placeholder: "none" }, KEPT_RUNTIME] },
-			kindOf,
-			proc,
-		);
+		planBubblewrap({ ...policy, readOnly: [...policy.readOnly, { path: bubblewrap }, KEPT_RUNTIME] }, kindOf, proc);
 
 	const empty = { network: false, paths: [], readOnly: [] };
 	const proc = chooseProcMount((tried) => {
@@ -87,38 +86,25 @@ export function findEngine(writable: readonly string[]): Engine | { problem: str
 		};
 	}
 
-	// A placeholder one launch left can hold up the protection of another that is still running, so the
-	// placeholders are removed only once no launch is running.
-	let running = 0;
-	const left: ReturnType<typeof planBubblewrap>["leftovers"] = [];
 	return {
 		proc,
 		launch: (argv, policy) => {
-			const { args, leftovers } = plan(policy, proc);
-			running += 1;
-			let cleaned = false;
+			checkPaths(policy);
+			const { args } = plan(policy, proc);
 			return {
 				file: bubblewrap,
 				args: ["--seccomp", "3", ...args, "--", ...argv],
 				inputs: [filter],
-				cleanUp: () => {
-					if (cleaned) return;
-					cleaned = true;
-					running -= 1;
-					left.push(...leftovers);
-					if (running > 0) return;
-					for (const { path, kind } of left.splice(0)) {
-						try {
-							if (kind === "folder") rmdirSync(path);
-							else if (statSync(path).size === 0) unlinkSync(path);
-						} catch {
-							// Something else changed the path since, so it is no longer ours to remove.
-						}
-					}
-				},
+				cleanUp: () => {},
 			};
 		},
 	};
+}
+
+function checkPaths(policy: Policy): void {
+	for (const { path } of [...policy.paths, ...policy.readOnly]) {
+		if (kindOf(path) === "missing") throw new Error(`Policy path ${path} does not exist.`);
+	}
 }
 
 /** The program that runs `command` under `shellPath`, or under the default shell. */
