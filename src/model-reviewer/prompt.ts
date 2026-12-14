@@ -9,7 +9,7 @@ export interface ReviewPrompt {
 	parts: string[];
 }
 
-/** A command or a patch is never shortened for review, so one over this size cannot be reviewed at all. */
+/** An action is never shortened for review, so one over this size cannot be reviewed at all. */
 const ACTION_TOKENS = 16_000;
 
 /** The most one note from an earlier stage may take. */
@@ -33,7 +33,9 @@ export function reviewPrompt(input: {
 			? request.action.command
 			: request.action.kind === "read"
 				? request.action.path
-				: request.action.diff;
+				: request.action.kind === "write"
+					? request.action.content
+					: JSON.stringify(request.action.edits);
 	if (tokens(text) > ACTION_TOKENS) {
 		throw new Error(
 			`the ${name} is ${Buffer.byteLength(text)} bytes, more than a reviewer reads in one piece (${ACTION_TOKENS * 4} bytes)`,
@@ -88,7 +90,6 @@ function leftBy(step: Step): unknown {
 	return step.outcome.data;
 }
 
-/** A file tool's change is laid out as Codex lays out an apply_patch call for the reviewer it trained. */
 function actionFor({ action, access, reason }: ReviewRequest) {
 	const explanation = reason === undefined ? {} : { agent_reason: reason };
 	switch (action.kind) {
@@ -97,7 +98,16 @@ function actionFor({ action, access, reason }: ReviewRequest) {
 		case "read":
 			return { access, ...explanation, tool: "read", path: action.path };
 		case "write":
-			return { access, ...explanation, tool: "apply_patch", files: [action.path], patch: action.diff };
+			return {
+				access,
+				...explanation,
+				tool: "write",
+				path: action.path,
+				content: action.content,
+				exclusive: action.exclusive,
+			};
+		case "edit":
+			return { access, ...explanation, tool: "edit", path: action.path, edits: action.edits };
 	}
 }
 

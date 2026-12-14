@@ -248,6 +248,7 @@ describe("a review that stops at a question", () => {
 });
 
 it.each([
+	["edit", { network: false, read: ["/file"], write: [] }],
 	["read", { network: true, read: ["/file"], write: [] }],
 	["read", { network: false, read: [], write: ["/file"] }],
 	["write", { network: false, read: [], write: ["/other"] }],
@@ -256,7 +257,10 @@ it.each([
 	const human = asker("human");
 	const request: ReviewRequest = {
 		id: "file",
-		action: { kind, path: "/file", diff: "+" },
+		action:
+			kind === "edit"
+				? { kind, path: "/file", edits: [{ oldText: "a", newText: "b" }] }
+				: { kind, path: "/file", content: "+" },
 		access: { network: access.network, read: [...access.read], write: [...access.write] },
 	};
 	await expect(review(request, [human])).rejects.toThrow("access");

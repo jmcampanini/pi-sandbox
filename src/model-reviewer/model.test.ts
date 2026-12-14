@@ -269,7 +269,7 @@ describe("the model stage", () => {
 		await expect(review).rejects.toThrow("the review was cancelled");
 	});
 
-	it("shows the model a file change as an apply_patch action, and approves the access the change needs", async () => {
+	it("shows the model a structured edit, and approves the access the change needs", async () => {
 		const { stage, sent } = reviewer([JSON.stringify(ALLOW)]);
 
 		const outcome = await stage.review(EDIT, []);
@@ -288,11 +288,14 @@ describe("the model stage", () => {
 				"    ],",
 				'    "read": []',
 				"  },",
-				'  "tool": "apply_patch",',
-				'  "files": [',
-				'    "/repo/vendor/retry.js"',
-				"  ],",
-				'  "patch": "*** Begin Patch\\n*** Update File: /repo/vendor/retry.js\\n@@\\n-delay: 100\\n+delay: 250\\n*** End Patch"',
+				'  "tool": "edit",',
+				'  "path": "/repo/vendor/retry.js",',
+				'  "edits": [',
+				"    {",
+				'      "oldText": "delay: 100",',
+				'      "newText": "delay: 250"',
+				"    }",
+				"  ]",
 				"}",
 				">>> APPROVAL REQUEST END",
 				"",
@@ -304,12 +307,29 @@ describe("the model stage", () => {
 		});
 	});
 
+	it("shows an exclusive empty write to the model", async () => {
+		const { stage, sent } = reviewer([JSON.stringify(ALLOW)]);
+		await stage.review({ ...PLAIN, action: { kind: "write", path: "/file", content: "", exclusive: true } }, []);
+		expect(sent[0]!.parts.at(-1)).toContain(
+			JSON.stringify({ access: "sandbox", tool: "write", path: "/file", content: "", exclusive: true }, null, 2),
+		);
+	});
+
+	it("refuses an oversized batch of edits without sending a partial change", async () => {
+		const { stage, sent } = reviewer([]);
+		const edits = [{ oldText: "a".repeat(32000), newText: "b".repeat(32000) }];
+		await expect(stage.review({ ...EDIT, action: { ...EDIT.action, edits } }, [])).rejects.toThrow(
+			"more than a reviewer reads",
+		);
+		expect(sent).toEqual([]);
+	});
+
 	it("refuses a change too long to review whole, before it asks the model", async () => {
 		const { stage, sent } = reviewer([JSON.stringify(ALLOW)]);
 
-		await expect(stage.review({ ...EDIT, action: { ...EDIT.action, diff: "x".repeat(64_001) } }, [])).rejects.toThrow(
-			"the change is 64001 bytes, more than a reviewer reads in one piece (64000 bytes)",
-		);
+		await expect(
+			stage.review({ ...EDIT, action: { kind: "write", path: EDIT.action.path, content: "x".repeat(64_001) } }, []),
+		).rejects.toThrow("the change is 64001 bytes, more than a reviewer reads in one piece (64000 bytes)");
 		expect(sent).toEqual([]);
 	});
 

@@ -1,9 +1,12 @@
 import { type Access, matchesFileAccess } from "../engine/access.ts";
 
+export type Edit = { oldText: string; newText: string };
+
 export type Action =
 	| { kind: "run"; command: string; cwd: string }
 	| { kind: "read"; path: string }
-	| { kind: "write"; path: string; diff: string };
+	| { kind: "write"; path: string; content: string; exclusive?: boolean }
+	| { kind: "edit"; path: string; edits: Edit[] };
 
 export type ReviewRequest = { id: string; action: Action; access: Access; reason?: string };
 
@@ -132,7 +135,9 @@ async function runFrom(
 		throw new Error("Each stage needs a unique ID so questions can be resumed.");
 	const { action, access } = request;
 	if (action.kind !== "run" && !matchesFileAccess(access, action.kind, action.path))
-		throw new Error(`A ${action.kind} can request only ${action.kind} access to ${action.path}.`);
+		throw new Error(
+			`A ${action.kind} can request only ${action.kind === "read" ? "read" : "write"} access to ${action.path}.`,
+		);
 	const steps = [...done];
 
 	for (const [index, stage] of stages.entries()) {

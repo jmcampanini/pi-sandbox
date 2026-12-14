@@ -95,18 +95,21 @@ describe("the human stage", () => {
 		});
 	});
 
-	it("asks about a file change with its patch", async () => {
+	it("shows the target and replacement to the user", async () => {
 		expect(await ask(EDIT)).toMatchObject({
 			question: {
-				prompt: "Write this file with the sandbox plus write /repo/vendor/retry.js?",
-				detail: "*** Update File: /repo/vendor/retry.js\n@@\n-delay: 100\n+delay: 250",
+				prompt: "Edit this file with the sandbox plus write /repo/vendor/retry.js?",
+				detail: "/repo/vendor/retry.js\n-delay: 100\n+delay: 250",
 			},
 		});
 	});
 
-	it("shows a write diff supplied by a host without patch markers", async () => {
-		expect(await ask({ ...EDIT, action: { ...EDIT.action, diff: "-old\n+new" } })).toMatchObject({
-			question: { detail: "/repo/vendor/retry.js\n-old\n+new" },
+	it.each([
+		[true, "", "Create", "(empty file)"],
+		[false, "new text", "Create or overwrite", "new text"],
+	] as const)("shows the write content and exclusive flag %s", async (exclusive, content, verb, shown) => {
+		expect(await ask({ ...PLAIN, action: { kind: "write", path: "/notes", content, exclusive } })).toMatchObject({
+			question: { prompt: `${verb} this file with the default sandbox?`, detail: `/notes\n${shown}` },
 		});
 	});
 	it("approves with the access that was asked", async () => {

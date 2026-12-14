@@ -34,7 +34,7 @@ describe("resolvePolicy", () => {
 	});
 
 	it("gives the default sandbox the base's rules and keeps the protected folder read-only", () => {
-		expect(resolvePolicy(settings, "sandbox", { cwd, home })).toEqual({
+		expect(resolvePolicy(settings, "sandbox")).toEqual({
 			network: false,
 			paths: settings.paths,
 			readOnly: [{ path: join(cwd, ".pi") }],
@@ -44,7 +44,7 @@ describe("resolvePolicy", () => {
 	it("adds a rule for each path the access grants beyond what the settings give", () => {
 		const access = { network: true, write: [join(home, ".npm"), join(cwd, "out")], read: [] };
 
-		const policy = resolvePolicy(settings, access, { cwd, home });
+		const policy = resolvePolicy(settings, access);
 
 		expect(policy.network).toBe(true);
 		expect(policy.paths).toEqual([...settings.paths, { path: join(home, ".npm"), mode: "write" }]);
@@ -53,13 +53,13 @@ describe("resolvePolicy", () => {
 	it("never takes reach away: a read grant leaves a writable path writable", () => {
 		const access = { network: false, write: [], read: [cwd, join(cwd, "src")] };
 
-		expect(resolvePolicy(settings, access, { cwd, home }).paths).toEqual(settings.paths);
+		expect(resolvePolicy(settings, access).paths).toEqual(settings.paths);
 	});
 
 	it("never takes reach away: a read grant inside a folder granted for writing leaves it all writable", () => {
 		const access = { network: false, write: [join(home, ".ssh")], read: [join(home, ".ssh/config")] };
 
-		expect(resolvePolicy(settings, access, { cwd, home }).paths).toEqual([
+		expect(resolvePolicy(settings, access).paths).toEqual([
 			{ path: cwd, mode: "write" },
 			{ path: join(cwd, ".pi"), mode: "read", locked: true },
 			{ path: "/scratch", mode: "write" },
@@ -69,7 +69,7 @@ describe("resolvePolicy", () => {
 	});
 
 	it("opens a hidden path the access names", () => {
-		const policy = resolvePolicy(settings, { network: false, write: [], read: [join(home, ".ssh")] }, { cwd, home });
+		const policy = resolvePolicy(settings, { network: false, write: [], read: [join(home, ".ssh")] });
 
 		expect(policy.paths).toEqual([
 			{ path: cwd, mode: "write" },
@@ -81,7 +81,7 @@ describe("resolvePolicy", () => {
 	});
 
 	it("leaves a hidden path hidden when the access names a folder above it", () => {
-		const policy = resolvePolicy(settings, { network: false, write: [home], read: [] }, { cwd, home });
+		const policy = resolvePolicy(settings, { network: false, write: [home], read: [] });
 
 		expect(policy.paths).toEqual([...settings.paths, { path: home, mode: "write" }]);
 	});
@@ -93,7 +93,7 @@ describe("resolvePolicy", () => {
 			read: [join(home, ".ssh/config")],
 		};
 
-		expect(resolvePolicy(settings, access, { cwd, home }).paths).toEqual([
+		expect(resolvePolicy(settings, access).paths).toEqual([
 			...settings.paths,
 			{ path: join(home, ".ssh/known_hosts"), mode: "write" },
 			{ path: join(home, ".ssh/config"), mode: "read" },
@@ -158,11 +158,7 @@ describe("resolvePolicy", () => {
 		};
 
 		expect(
-			resolvePolicy(
-				hidden,
-				{ network: false, write: [join(cwd, ".pi/hidden/settings.json")], read: [] },
-				{ cwd, home },
-			).paths.at(-1),
+			resolvePolicy(hidden, { network: false, write: [join(cwd, ".pi/hidden/settings.json")], read: [] }).paths.at(-1),
 		).toEqual({ path: join(cwd, ".pi/hidden/settings.json"), mode: "read" });
 	});
 
@@ -178,12 +174,12 @@ describe("resolvePolicy", () => {
 			writeFileSync(join(record, "gitdir"), git);
 			writeFileSync(git, `gitdir: ${record}\n`);
 		}
-		expect(resolvePolicy({ network: false, paths: [] }, "sandbox", { cwd, home })).toEqual({
+		expect(resolvePolicy({ network: false, paths: [] }, "sandbox")).toEqual({
 			network: false,
 			paths: [],
 			readOnly: [],
 		});
-		expect(resolvePolicy({ network: false, paths: [{ path: cwd, mode: "write" }] }, "sandbox", { cwd, home })).toEqual({
+		expect(resolvePolicy({ network: false, paths: [{ path: cwd, mode: "write" }] }, "sandbox")).toEqual({
 			network: false,
 			paths: [{ path: cwd, mode: "write" }],
 			readOnly: [],

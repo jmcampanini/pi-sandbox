@@ -56,7 +56,7 @@ export function lockedMode(rules: readonly PathRule[], path: string): PathMode |
 }
 
 /** Keep nested overrides and grants within all ancestor locks. Only the engine needs mount exceptions. */
-export function resolvePolicy(base: Policy, access: "sandbox" | SpecificAccess, _where: Place): ResolvedPolicy {
+export function resolvePolicy(base: Policy, access: "sandbox" | SpecificAccess): ResolvedPolicy {
 	const readOnly = base.paths.filter((r) => r.locked && r.mode === "read").map(({ path }) => ({ path }));
 	const rules = new Map<string, PathRule>();
 	const set = (path: string, mode: PathMode, locked?: boolean) => {

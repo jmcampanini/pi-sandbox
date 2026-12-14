@@ -1,10 +1,10 @@
 import { describeAccess } from "../engine/access.ts";
-import { patchBody } from "./patch.ts";
 import {
 	stage,
 	type Stage,
 	type StageOptions,
 	type Answer,
+	type Edit,
 	type Ask,
 	noteOf,
 	type Outcome,
@@ -87,7 +87,11 @@ function questionAbout(request: ReviewRequest, steps: readonly Step[], limits: Q
 function asked(request: ReviewRequest): string[] {
 	const { access } = request;
 	if (request.action.kind === "read") return [`Read this file with ${describeAccess(access)}?`];
-	if (request.action.kind === "write") return [`Write this file with ${describeAccess(access)}?`];
+	if (request.action.kind === "edit") return [`Edit this file with ${describeAccess(access)}?`];
+	if (request.action.kind === "write") {
+		const verb = request.action.exclusive ? "Create" : "Create or overwrite";
+		return [`${verb} this file with ${describeAccess(access)}?`];
+	}
 
 	const extras =
 		typeof access === "string"
@@ -104,8 +108,13 @@ function asked(request: ReviewRequest): string[] {
 function subject(request: ReviewRequest): string {
 	if (request.action.kind === "run") return request.action.command;
 	if (request.action.kind === "read") return request.action.path;
-	const { path, diff } = request.action;
-	return diff.startsWith("*** Begin Patch\n") ? patchBody(diff) : `${path}\n${diff}`;
+	const action = request.action;
+	if (action.kind === "write") return `${action.path}\n${action.content || "(empty file)"}`;
+	return [action.path, ...action.edits.map(renderEdit)].join("\n");
+}
+
+function renderEdit({ oldText, newText }: Edit): string {
+	return `-${oldText.replaceAll("\n", "\n-")}\n+${newText.replaceAll("\n", "\n+")}`;
 }
 
 /** Cuts text to a limit and says how much it left out. */
