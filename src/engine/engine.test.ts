@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { findEngine, inShell } from "./engine.ts";
-import { helperProgram, runHelper } from "./helper.ts";
+import { helperProgram } from "./helper.ts";
 import { type ResolvedPolicy as Policy, resolvePolicy } from "./policy.ts";
 import { run } from "./run.ts";
 
@@ -50,20 +50,24 @@ describe.skipIf(noSandbox)("a launch", () => {
 				],
 			},
 			"sandbox",
-			{ cwd: project, home: homedir() },
 		);
 
 	const sandboxed = async (command: string, under: Policy): Promise<{ exitCode: number; output: string }> => {
 		if ("problem" in engine) throw new Error(engine.problem);
 		const chunks: Buffer[] = [];
 		const launch = engine.launch(inShell(command), under);
-		try {
-			const { exitCode } = await run(launch, { cwd: project, onOutput: (data) => void chunks.push(data) });
-			return { exitCode, output: Buffer.concat(chunks).toString() };
-		} finally {
-			launch.cleanUp();
-		}
+		const { exitCode } = await run(launch, { cwd: project, onOutput: (data) => void chunks.push(data) });
+		return { exitCode, output: Buffer.concat(chunks).toString() };
 	};
+
+	it("rejects a policy path redirected after resolution on direct launch", () => {
+		if ("problem" in engine) throw new Error(engine.problem);
+		const folder = join(project, ".host");
+		const resolved = policy();
+		rmSync(folder, { recursive: true });
+		symlinkSync(outside, folder);
+		expect(() => engine.launch(inShell("true"), resolved)).toThrow(folder);
+	});
 
 	it("lets a program write where the policy says it may, and read but not write anywhere else", async () => {
 		const result = await sandboxed(
@@ -95,8 +99,17 @@ describe.skipIf(noSandbox)("a launch", () => {
 
 	it("runs the file helper under the same policy as a command", async () => {
 		if ("problem" in engine) throw new Error(engine.problem);
-		const inSandbox = (operation: "read" | "write", file: string, input?: Buffer): Promise<Buffer> =>
-			runHelper(engine.launch(helperProgram(operation, file), policy()), input);
+		const inSandbox = async (operation: "read" | "write", file: string, input?: Buffer): Promise<Buffer> => {
+			const out: Buffer[] = [];
+			const { exitCode } = await run(engine.launch(helperProgram(operation, file), policy()), {
+				cwd: "/",
+				env: { BUN_BE_BUN: "1" },
+				stdin: input,
+				onOutput: (part) => out.push(part),
+			});
+			if (exitCode !== 0) throw new Error(Buffer.concat(out).toString());
+			return Buffer.concat(out);
+		};
 
 		await inSandbox("write", join(project, "notes/first.txt"), Buffer.from("first\n"));
 

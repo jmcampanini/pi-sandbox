@@ -1,29 +1,14 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import type { Launch, Engine } from "./engine.ts";
-import type { ResolvedPolicy } from "./policy.ts";
 import { RUNTIME } from "./engine.ts";
 
-/**
- * One thing the helper does to one path. `resolve` puts out the file the path leads to, `read` puts out its bytes,
- * and `write` takes the new content on its input and makes the folders on the way to the file.
- */
-export type FileOperation = "resolve" | "access-read" | "read" | "write" | "create";
+type FileOperation = "read" | "write" | "create" | "edit";
 
 /**
  * The helper's whole program, handed over as text because a file in the project is one a sandboxed command could
  * rewrite.
- *
- * `resolve` follows the path from inside the sandbox, so what the sandbox hides is not there to follow. What does
- * not exist yet, or what the sandbox will not show, keeps its name under the folder above it. A name that is not
- * UTF-8 is refused, since as text it would name another file.
- *
- * `write` is given a file `resolve` found. It makes the file's folder its working directory and checks that the
- * kernel names it as that folder, so a link put on the way during a review gets nothing written through it. It then
- * opens the file there by name without following a link, once all of the new content has come.
  */
-const SCRIPT = `
+const SCRIPT = String.raw`
 const fs = require("node:fs");
-const { basename, dirname, join } = require("node:path");
+const { basename, dirname } = require("node:path");
 const [operation, path] = process.argv.slice(-2);
 const input = () =>
 	new Promise((resolve, reject) => {
@@ -31,24 +16,78 @@ const input = () =>
 		process.stdin.on("data", (part) => parts.push(part)).on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
 	});
 const failure = (code, text) => Object.assign(new Error(code + ": " + text + ", open '" + path + "'"), { code });
-const fileAt = (path) => {
-	try {
-		fs.statSync(path);
-		const bytes = fs.realpathSync.native(path, "buffer");
-		const text = bytes.toString("utf8");
-		if (!Buffer.from(text, "utf8").equals(bytes)) throw failure("EILSEQ", "a name on the way is not valid UTF-8");
-		return text;
-	} catch (error) {
-		if (error.code !== "ENOENT" && error.code !== "EPERM") throw error;
+const lf = (text) => text.replace(/\r\n?/g, "\n");
+const matchEdits = (text, edits) => {
+	if (!Array.isArray(edits) || edits.length === 0) throw failure("EINVAL", "expected at least one edit");
+	const matches = edits.map(({ oldText, newText }) => {
+		if (!oldText) throw failure("EINVAL", "oldText must not be empty");
+		if (!oldText.isWellFormed() || !newText.isWellFormed()) throw failure("EINVAL", "invalid Unicode in edit");
+		const needle = lf(oldText);
+		const replacement = lf(newText);
+		if (needle === replacement) throw failure("EINVAL", "edit makes no change");
+		const start = text.indexOf(needle);
+		if (start < 0) throw failure("EINVAL", "oldText was not found");
+		if (text.indexOf(needle, start + 1) >= 0) throw failure("EINVAL", "oldText is not unique");
+		return { start, end: start + needle.length, replacement };
+	});
+	matches.sort((a, b) => a.start - b.start);
+	for (let i = 1; i < matches.length; i++) {
+		if (matches[i].start < matches[i - 1].end) throw failure("EINVAL", "edits overlap");
 	}
-	const name = basename(path);
-	if (name === "." || name === ".." || path.endsWith("/")) throw failure("ENOENT", "no such file or directory");
-	return join(fileAt(dirname(path)), name);
+	return matches;
+};
+const editText = (original, edits) => {
+	const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
+	const source = original.slice(bom.length);
+	const text = lf(source);
+	const matches = matchEdits(text, edits);
+	let crlf = source.indexOf("\r\n");
+	let extra = 0;
+	const offset = (index) => {
+		while (crlf !== -1 && crlf - extra < index) {
+			extra++;
+			crlf = source.indexOf("\r\n", crlf + 2);
+		}
+		return index + extra;
+	};
+	let result = bom;
+	let endsWithCR = false;
+	const append = (part) => {
+		if (!part) return;
+		if (endsWithCR && part.startsWith("\n")) result += "\n";
+		result += part;
+		endsWithCR = part.endsWith("\r");
+	};
+	let cursor = 0;
+	for (const { start, end, replacement } of matches) {
+		const from = offset(start);
+		const to = offset(end);
+		append(source.slice(cursor, from));
+		const endings = source.slice(from, to).match(/\r\n?|\n/g) ?? [];
+		const fallback = endings.at(-1) ?? source.slice(from).match(/\r\n?|\n/)?.[0] ?? source.match(/\r\n?|\n/)?.[0] ?? "\n";
+		const lines = replacement.split("\n");
+		append(lines[0]);
+		for (let i = 1; i < lines.length; i++) {
+			append(endings[i - 1] ?? fallback);
+			append(lines[i]);
+		}
+		cursor = to;
+	}
+	append(source.slice(cursor));
+	if (lf(result) === lf(original)) throw failure("EINVAL", "edits make no change");
+	return result;
+};
+const editFile = (descriptor, edits) => {
+	const original = fs.readFileSync(descriptor);
+	const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original);
+	const updated = Buffer.from(editText(text, edits));
+	for (let at = 0; at < updated.length;) {
+		at += fs.writeSync(descriptor, updated, at, updated.length - at, at);
+	}
+	fs.ftruncateSync(descriptor, updated.length);
 };
 const run = async () => {
-	if (operation === "resolve") process.stdout.write(fileAt(path));
-	if (operation === "access-read") fs.accessSync(path, fs.constants.R_OK);
-	if (operation === "write" || operation === "create") {
+	if (operation !== "read") {
 		const content = await input();
 		const folder = dirname(path);
 		const entered = () => {
@@ -60,7 +99,7 @@ const run = async () => {
 		try {
 			checked = entered();
 		} catch (error) {
-			if (error.code === "ENOENT") {
+			if (error.code === "ENOENT" && operation !== "edit") {
 				fs.mkdirSync(folder, { recursive: true });
 				checked = entered();
 			} else if (error.code === "EPERM" && process.platform === "darwin") {
@@ -73,19 +112,24 @@ const run = async () => {
 			const message = "ELOOP: a link now stands on the way to " + path + ", so nothing was written. Check where the path leads before writing again.";
 			throw Object.assign(new Error(message), { code: "ELOOP" });
 		}
-		const { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_NOFOLLOW } = fs.constants;
+		const { O_RDWR, O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_NOFOLLOW } = fs.constants;
 		let descriptor;
 		try {
-			descriptor = fs.openSync(name, O_WRONLY | O_CREAT | (operation === "create" ? O_EXCL : O_TRUNC) | O_NOFOLLOW, 0o666);
+			const flags = operation === "edit" ? O_RDWR : O_WRONLY | O_CREAT | (operation === "create" ? O_EXCL : O_TRUNC);
+			descriptor = fs.openSync(name, flags | O_NOFOLLOW, 0o666);
 		} catch (error) {
 			error.message = error.message.replace("'" + name + "'", () => "'" + path + "'");
 			throw error;
 		}
-		fs.writeFileSync(descriptor, content);
-		fs.closeSync(descriptor);
+		try {
+			if (operation === "edit") editFile(descriptor, JSON.parse(content.toString("utf8")));
+			else fs.writeFileSync(descriptor, content);
+		} finally {
+			fs.closeSync(descriptor);
+		}
 	}
 	if (operation === "read") {
-		const descriptor = fs.openSync(path, "r");
+		const descriptor = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
 		const stats = fs.fstatSync(descriptor);
 		const end = stats.isFile() && stats.size > 0 ? { end: stats.size - 1 } : {};
 		await new Promise((resolve, reject) => {
@@ -104,61 +148,6 @@ export function helperProgram(operation: FileOperation, path: string): string[] 
 	return [RUNTIME, "-e", SCRIPT, operation, path];
 }
 
-/** Read-only operations used to resolve targets, match edits and stream a reviewed file. */
-export function sandboxFiles({ engine, policy }: { engine: Engine; policy: ResolvedPolicy }) {
-	return {
-		inspect(operation: Exclude<FileOperation, "write" | "create">, path: string, signal?: AbortSignal) {
-			return runHelper(engine.launch(helperProgram(operation, path), policy), undefined, signal);
-		},
-		async *stream(path: string, signal?: AbortSignal) {
-			yield* streamHelper(engine.launch(helperProgram("read", path), policy), signal);
-		},
-	};
-}
-
-interface Running {
-	child: ChildProcess;
-	/** Resolves when the helper did its work, and rejects with its error otherwise. */
-	done: Promise<void>;
-}
-
-/**
- * Starts a helper with `BUN_BE_BUN`, which a standalone Bun program needs to run a script, as its whole environment:
- * a variable can make the runtime load other code first. Cancelling `signal` kills the helper.
- */
-function start(launch: Launch, signal: AbortSignal | undefined): Running {
-	let child: ChildProcess;
-	try {
-		child = spawn(launch.file, launch.args, {
-			cwd: "/",
-			env: { BUN_BE_BUN: "1" },
-			stdio: ["pipe", "pipe", "pipe", ...launch.inputs.map(() => "pipe" as const)],
-			killSignal: "SIGKILL",
-			...(signal === undefined ? {} : { signal }),
-		});
-	} catch (error) {
-		launch.cleanUp();
-		throw error;
-	}
-	launch.inputs.forEach((input, index) => {
-		const pipe = child.stdio[3 + index];
-		if (pipe && "end" in pipe) pipe.on("error", () => {}).end(input);
-	});
-	child.stdin?.on("error", () => {});
-
-	const said: Buffer[] = [];
-	child.stderr?.on("data", (part: Buffer) => said.push(part));
-	const done = new Promise<void>((resolve, reject) => {
-		child.once("error", reject);
-		child.once("close", (code) => {
-			if (code === 0) resolve();
-			else reject(failure(Buffer.concat(said).toString("utf8")));
-		});
-	}).finally(() => launch.cleanUp());
-	done.catch(() => {});
-	return { child, done };
-}
-
 /** The error the helper reported, with its code, as a file operation in this process would have thrown it. */
 export function failure(said: string): Error {
 	try {
@@ -166,26 +155,4 @@ export function failure(said: string): Error {
 		if (typeof message === "string") return Object.assign(new Error(message), typeof code === "string" ? { code } : {});
 	} catch {}
 	return new Error(`The sandbox could not run the file operation. ${said.trim() || "It ended with no message."}`);
-}
-
-/** Runs a helper to its end, giving it `input`, and resolves to what it put out. */
-export async function runHelper(launch: Launch, input?: Buffer, signal?: AbortSignal): Promise<Buffer> {
-	const { child, done } = start(launch, signal);
-	const out: Buffer[] = [];
-	child.stdout?.on("data", (part: Buffer) => out.push(part));
-	child.stdin?.end(input);
-	await done;
-	return Buffer.concat(out);
-}
-
-/** Runs a helper and gives what it puts out as it comes. Leaving the loop early stops the helper. */
-async function* streamHelper(launch: Launch, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
-	const { child, done } = start(launch, signal);
-	child.stdin?.end();
-	try {
-		for await (const part of child.stdout ?? []) yield part as Uint8Array;
-		await done;
-	} finally {
-		child.kill("SIGKILL");
-	}
 }

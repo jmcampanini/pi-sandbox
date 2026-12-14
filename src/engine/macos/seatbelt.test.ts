@@ -25,7 +25,6 @@ describe("seatbeltProfile", () => {
 				],
 			},
 			{ write: ["/repo", "/repo/private/key", "/repo/frozen/file"], network: false, read: [] },
-			{ cwd: "/repo", home: "/" },
 		);
 		const profile = seatbeltProfile(policy);
 		expect(profile).toContain('(deny file-read* (subpath "/repo/private"))');

@@ -21,8 +21,6 @@ export interface Launch {
 	args: string[];
 	/** What the program reads from descriptors 3 and up, in order. */
 	inputs: Buffer[];
-	/** Removes what the sandbox left on the host. Call it once the program has finished. */
-	cleanUp(): void;
 }
 
 export interface Engine {
@@ -47,7 +45,6 @@ export function findEngine(writable: readonly string[]): Engine | { problem: str
 					file: SEATBELT,
 					args: ["-p", seatbeltProfile({ ...policy, readOnly: [...policy.readOnly, KEPT_RUNTIME] }), ...argv],
 					inputs: [],
-					cleanUp: () => {},
 				};
 			},
 		};
@@ -95,16 +92,17 @@ export function findEngine(writable: readonly string[]): Engine | { problem: str
 				file: bubblewrap,
 				args: ["--seccomp", "3", ...args, "--", ...argv],
 				inputs: [filter],
-				cleanUp: () => {},
 			};
 		},
 	};
 }
 
+export function checkPath(path: string): void {
+	if (realpathSync.native(path) !== path) throw new Error(`Path ${path} must be absolute with links resolved.`);
+}
+
 function checkPaths(policy: Policy): void {
-	for (const { path } of [...policy.paths, ...policy.readOnly]) {
-		if (kindOf(path) === "missing") throw new Error(`Policy path ${path} does not exist.`);
-	}
+	for (const { path } of [...policy.paths, ...policy.readOnly]) checkPath(path);
 }
 
 /** The program that runs `command` under `shellPath`, or under the default shell. */

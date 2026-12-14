@@ -20,6 +20,7 @@ export interface RunOptions {
 	signal?: AbortSignal | undefined;
 	/** Takes each piece of the program's output and error streams as it comes. */
 	onOutput: (data: Buffer) => void;
+	onErrorOutput?: (data: Buffer) => void;
 }
 
 /** Why a run ended with no exit code to report. */
@@ -100,20 +101,22 @@ export async function run(launch: Launch, options: RunOptions): Promise<{ exitCo
 			clearTimeout(quiet);
 			quiet = setTimeout(finish, QUIET_AFTER_EXIT_MS);
 		};
-		const forward = (data: Buffer): void => {
-			if (outputFailure) return;
-			try {
-				onOutput(data);
-			} catch (error) {
-				outputFailure = { error };
-				stop();
-				return;
-			}
-			if (exit !== undefined) waitForQuiet();
-		};
+		const forward =
+			(send: (data: Buffer) => void) =>
+			(data: Buffer): void => {
+				if (outputFailure) return;
+				try {
+					send(data);
+				} catch (error) {
+					outputFailure = { error };
+					stop();
+					return;
+				}
+				if (exit !== undefined) waitForQuiet();
+			};
 
-		child.stdout?.on("data", forward);
-		child.stderr?.on("data", forward);
+		child.stdout?.on("data", forward(onOutput));
+		child.stderr?.on("data", forward(options.onErrorOutput ?? onOutput));
 		signal?.addEventListener("abort", stop, { once: true });
 		child.once("error", finish);
 		child.once("exit", (code, killedBy) => {

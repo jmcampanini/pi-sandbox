@@ -10,10 +10,12 @@ export type SpecificAccess = {
 /** How a command runs: in the default sandbox or in the sandbox with extras. */
 export type Access = "sandbox" | SpecificAccess;
 
-export function matchesFileAccess(access: Access, kind: "read" | "write", path: string): boolean {
+export function matchesFileAccess(access: Access, kind: "read" | "write" | "edit", path: string): boolean {
 	return (
 		access === "sandbox" ||
-		(!access.network && access.read.length + access.write.length === 1 && access[kind][0] === path)
+		(!access.network &&
+			access.read.length + access.write.length === 1 &&
+			access[kind === "edit" ? "write" : kind][0] === path)
 	);
 }
 

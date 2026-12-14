@@ -1,6 +1,5 @@
 export { type Access, covers, intersectAccess, describeAccess, type SpecificAccess } from "./access.ts";
 export { type Engine, findEngine, inShell, type Launch } from "./engine.ts";
-export { sandboxFiles } from "./helper.ts";
 export { blockHint } from "./hint.ts";
 export { takesInProc } from "./linux/bubblewrap.ts";
 export {

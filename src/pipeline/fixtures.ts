@@ -12,9 +12,9 @@ export const ESCALATED = {
 export const EDIT = {
 	id: "call-2",
 	action: {
-		kind: "write",
+		kind: "edit",
 		path: "/repo/vendor/retry.js",
-		diff: "*** Begin Patch\n*** Update File: /repo/vendor/retry.js\n@@\n-delay: 100\n+delay: 250\n*** End Patch",
+		edits: [{ oldText: "delay: 100", newText: "delay: 250" }],
 	},
 	access: { network: false, write: ["/repo/vendor/retry.js"], read: [] },
 } satisfies ReviewRequest;

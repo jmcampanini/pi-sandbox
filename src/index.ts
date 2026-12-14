@@ -1,16 +1,4 @@
-export {
-	execute,
-	read,
-	run,
-	write,
-	Refused,
-	additionalAccess,
-	writeAccess,
-	denialText,
-	denyingVerdict,
-	type Execution,
-	type Request,
-} from "./calls.ts";
+export { execute, Refused, additionalAccess, writeAccess, denialText, denyingVerdict } from "./calls.ts";
 export {
 	resolvePolicy,
 	type Policy,
@@ -27,6 +15,7 @@ export {
 	rules,
 	human,
 	type Action,
+	type Edit,
 	type Stage,
 	type ReviewRequest,
 	type Review,

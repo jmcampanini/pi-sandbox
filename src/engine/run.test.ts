@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Launch } from "./engine.ts";
 import { run } from "./run.ts";
 
-const sh = (script: string): Launch => ({ file: "sh", args: ["-c", script], inputs: [], cleanUp: () => {} });
+const sh = (script: string): Launch => ({ file: "sh", args: ["-c", script], inputs: [] });
 const collect = () => {
 	const chunks: Buffer[] = [];
 	return { onOutput: (data: Buffer) => void chunks.push(data), text: () => Buffer.concat(chunks).toString() };
@@ -25,17 +25,21 @@ describe("run", () => {
 	});
 });
 
-it("stops the command and rejects with the original output error", async () => {
-	const error = new Error("output failed");
-	let calls = 0;
-	await expect(
-		run(sh("echo output; exec sleep 10"), {
-			cwd: process.cwd(),
-			onOutput() {
-				calls++;
-				throw error;
-			},
-		}),
-	).rejects.toBe(error);
-	expect(calls).toBe(1);
-});
+it.each(["onOutput", "onErrorOutput"] as const)(
+	"stops the command and rejects with the original %s error",
+	async (callback) => {
+		const error = new Error("output failed");
+		let calls = 0;
+		await expect(
+			run(sh("echo output >&2; exec sleep 10"), {
+				cwd: process.cwd(),
+				onOutput: () => {},
+				[callback]() {
+					calls++;
+					throw error;
+				},
+			}),
+		).rejects.toBe(error);
+		expect(calls).toBe(1);
+	},
+);
