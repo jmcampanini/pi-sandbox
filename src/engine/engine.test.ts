@@ -25,7 +25,7 @@ describe.skipIf(noSandbox)("a launch", () => {
 	const path = process.env.PATH;
 
 	beforeEach(() => {
-		root = realpathSync(mkdtempSync(join(tmpdir(), "sandbox-engine-")));
+		root = realpathSync(mkdtempSync(join(tmpdir(), "sandbox-engine reader's notes-")));
 		project = join(root, "project");
 		outside = join(root, "outside");
 		mkdirSync(join(project, ".host"), { recursive: true });
@@ -67,7 +67,7 @@ describe.skipIf(noSandbox)("a launch", () => {
 
 	it("lets a program write where the policy says it may, and read but not write anywhere else", async () => {
 		const result = await sandboxed(
-			`echo made > made.txt && cat ${join(outside, "notes.txt")} && echo taken > ${join(outside, "taken.txt")}`,
+			"echo made > made.txt && cat ../outside/notes.txt && echo taken > ../outside/taken.txt",
 			policy(),
 		);
 
@@ -85,7 +85,9 @@ describe.skipIf(noSandbox)("a launch", () => {
 	});
 
 	it("shows a program nothing of a path the policy denies", async () => {
-		const result = await sandboxed(`cat ${join(outside, "notes.txt")}`, policy({ deny: [outside] }));
+		const command = "cat ../outside/notes.txt";
+		expect(await sandboxed(command, policy())).toEqual({ exitCode: 0, output: "kept outside\n" });
+		const result = await sandboxed(command, policy({ deny: [outside] }));
 
 		expect(result.exitCode).not.toBe(0);
 		expect(result.output).not.toContain("kept outside");
