@@ -67,7 +67,7 @@ jobs:
 
   sandbox-sysbox:
     name: sandbox-sysbox-0.6
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
       SYSBOX_VERSION: 0.6.7
