@@ -42,7 +42,7 @@
     "oxlint-tsgolint": "7.0.2009",
     "typebox": "1.4.9",
     "typescript": "7.0.2",
-    "vite": "8.4.2",
+    "vite": "8.4.3",
     "vitest": "5.1.2"
   }
 }
