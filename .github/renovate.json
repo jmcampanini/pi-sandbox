@@ -67,9 +67,9 @@
       "automerge": true
     },
     {
-      "description": "jactionlint release tags start with v and the pin in mise.toml does not.",
+      "description": "arbitre release tags start with v and the pin in mise.toml does not.",
       "matchManagers": ["mise"],
-      "matchDepNames": ["jactionlint"],
+      "matchDepNames": ["arbitre"],
       "extractVersion": "^v(?<version>.+)$"
     }
   ]
