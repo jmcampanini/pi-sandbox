@@ -168,7 +168,7 @@ describe.skipIf(noSandbox)("a launch", () => {
 		const folder = dirname(RUNTIME);
 
 		const writable = await sandboxed(
-			shell('test -w "$1" && ! test -w "$2"', folder, RUNTIME),
+			shell('test -w "$1" && test -x "$2" && ! test -w "$2"', folder, RUNTIME),
 			policy({ permissions: [{ path: folder, mode: "write" }] }),
 		);
 		const hidden = await sandboxed(
@@ -270,19 +270,18 @@ describe.skipIf(noSandbox)("a launch", () => {
 	});
 
 	describe("that starts a background job", () => {
-		const beat = (): string => join(project, "beat");
-		const beats = (): number => statSync(beat(), { throwIfNoEntry: false })?.size ?? 0;
+		const beats = (): number => statSync(join(project, "beat"), { throwIfNoEntry: false })?.size ?? 0;
 		const stoppedBeating = async (): Promise<boolean> => {
 			const before = beats();
 			await wait(300);
 			return beats() === before;
 		};
 		const job = (noisy: boolean): string =>
-			`setInterval(() => { require("node:fs").appendFileSync(${JSON.stringify(beat())}, "."); ${noisy ? 'process.stdout.write("tick\\n");' : ""} }, 25);`;
+			`setInterval(() => { require("node:fs").appendFileSync("beat", "."); ${noisy ? 'process.stdout.write("tick\\n");' : ""} }, 25);`;
 		const withJob = (noisy: boolean, detached: boolean, then: string): string[] =>
 			node(
 				`require("node:child_process").spawn(process.execPath, ["-e", process.argv[1]], { stdio: "inherit", detached: ${detached} });
-				const beating = () => require("node:fs").existsSync(${JSON.stringify(beat())});
+				const beating = () => require("node:fs").existsSync("beat");
 				${then}`,
 				job(noisy),
 			);
