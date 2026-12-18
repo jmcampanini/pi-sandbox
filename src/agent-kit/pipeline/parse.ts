@@ -3,7 +3,8 @@ import type { Question, Review } from "./review.ts";
 type Check = (value: unknown, at: string) => void;
 
 function invalid(at: string, problem: string): never {
-	throw new Error(`Invalid review: ${at} ${problem}.`);
+	const subject = at.startsWith("rules") ? "command rules" : "review";
+	throw new Error(`Invalid ${subject}: ${at} ${problem}.`);
 }
 
 const string: Check = (value, at) => {
@@ -43,7 +44,7 @@ function object(required: Fields, optional: Fields = {}): Check {
 		for (const key of Object.keys(required)) if (!Object.hasOwn(value, key)) invalid(`${at}.${key}`, "is missing");
 		for (const [key, field] of Object.entries(value)) {
 			const check = fields.get(key);
-			if (check === undefined) invalid(`${at}.${key}`, "is not part of a review");
+			if (check === undefined) invalid(`${at}.${key}`, "is an unexpected field");
 			check(field, `${at}.${key}`);
 		}
 	};

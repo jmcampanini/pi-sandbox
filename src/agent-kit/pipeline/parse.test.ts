@@ -109,14 +109,9 @@ describe("parseReview", () => {
 
 	it.each([
 		["an unknown status", "status", "expired", "review.status must be one of approved, denied, waiting."],
-		["the state an older release nested", "state", { is: "waiting" }, "review.state is not part of a review."],
-		["a request ID", "request.id", "call-1", "review.request.id is not part of a review."],
-		[
-			"an exclusive write",
-			"request.action.exclusive",
-			true,
-			"review.request.action.exclusive is not part of a review.",
-		],
+		["the state an older release nested", "state", { is: "waiting" }, "review.state is an unexpected field."],
+		["a request ID", "request.id", "call-1", "review.request.id is an unexpected field."],
+		["an exclusive write", "request.action.exclusive", true, "review.request.action.exclusive is an unexpected field."],
 		[
 			"an unknown action",
 			"request.action.kind",
@@ -168,7 +163,7 @@ describe("parseReview", () => {
 		["a missing stage", "stage", MISSING, "review.stage is missing."],
 		["a question with no choices", "question.choices", MISSING, "review.question.choices is missing."],
 		["a choice with no ID", "question.choices.0.id", MISSING, "review.question.choices.0.id is missing."],
-		["a field of another status", "access", { ...NO_GRANTS }, "review.access is not part of a review."],
+		["a field of another status", "access", { ...NO_GRANTS }, "review.access is an unexpected field."],
 	])("rejects %s", async (_what, path, value, problem) => {
 		const record = await changed(path, value);
 

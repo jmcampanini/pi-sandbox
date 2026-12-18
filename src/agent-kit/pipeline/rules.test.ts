@@ -136,7 +136,7 @@ it("reports malformed command rules before reviewing any request", () => {
 		{ rules: [{ words: ["git"], outcome: "allow" }] },
 		{ rules: [{ words: ["git"], outcome: "approve" }] },
 	] as unknown[]) {
-		expect(() => rules(config as { rules: Rule[] })).toThrow(/rule/);
+		expect(() => rules(config as { rules: Rule[] })).toThrow("Invalid command rules: rules");
 	}
 });
 
