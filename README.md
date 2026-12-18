@@ -112,7 +112,26 @@ async function answerReview(saved: string, answer: Answer, currentPolicy: Policy
 }
 ```
 
-Pass the selected choice ID as `{ choice: "approve" }` or `{ choice: "deny", text: "..." }`. A dismissed question uses `{ unanswered: "dismissed" }`. If nobody can answer, use `{ unanswered: "nobody" }`. The human stage passes and records its reason in `steps`. A missing or unknown choice rejects the call. Custom questions with no choices take a text answer. Resume with the same unique, nonblank stage IDs and current context. Completed stages do not run again. If a policy change should invalidate earlier decisions, start a fresh review. The harness must prevent duplicate execution.
+Pass the selected choice ID as `{ choice: "approve" }` or `{ choice: "deny", text: "..." }`. A dismissed question uses `{ unanswered: "dismissed" }`. If nobody can answer, use `{ unanswered: "nobody" }`. The human stage passes and records its reason in `steps`. A missing or unknown choice rejects the call.
+
+Resume with the same ordered stages, unique nonblank IDs and current context. Execution of the pipeline continues at the waiting stage. Earlier stages are skipped, including any added before it. Start a new review when changing the pipeline or when a policy change should invalidate earlier decisions. The harness must prevent duplicate execution.
+
+A custom stage can ask for text with `choices: []`. Here the stage records a note and leaves the decision to the next reviewer. Pass `{ text: "..." }` to `resume` to answer. A custom approval or denial must include a string `reason`.
+
+```ts
+import { stage } from "@jmcampanini/pi-sandbox/agent-kit";
+
+const explain = stage("explain", {}, (_request, _steps, _context, answer) => {
+  if (!answer) return { outcome: "ask", question: { prompt: "Why save this?", choices: [] } };
+  return { outcome: "pass", data: "text" in answer ? answer.text : null };
+});
+const withNote = [explain, human()];
+const question = await review(request, withNote, { policy });
+if (question.status === "waiting") {
+  const next = await resume(question, { text: "For the release notes" }, withNote, { policy });
+  if (next.status === "waiting") console.log(next.question);
+}
+```
 
 Place command rules before `sandbox()` so matching denials apply even to routine requests. Rules match literal leading words. Wrappers, alternative spellings and dynamically constructed commands may evade a match. Rely on the engine's policy for enforcement. An approving rule can give a command more access than it requested. A helper can accompany an approved command but cannot approve a line on its own.
 
@@ -161,7 +180,7 @@ if (assessment.status === "denied") console.log(assessment.reason);
 ```
 
 - `host.evidence()` supplies events oldest first, excluding the pending call. Use `user` for the person's own prompts and `unverified-user` for injected messages. Tool calls have a tool name and one line of JSON input. Tool results include the tool name and output.
-- `host.connect(model)` returns an async function taking a prompt and abort signal. Send `prompt.system` as the system message and `prompt.userMessageParts` in order as a single user message. Return the model's text. The verdict needs `outcome`, `risk_level`, `user_authorization` and `rationale`.
+- `host.connect(model)` returns an async function taking a prompt and abort signal. Send `prompt.system` as the system message and `prompt.userMessageParts` in order as a single user message. Return the model's text. The verdict needs `outcome` (`"allow"` or `"deny"`), `risk_level`, `user_authorization` and `rationale`.
 - Implement `host.progress(message)` for status updates and supply `host.cancelled` for cancellation. A cancelled reviewer counts as a stage failure. With default settings this yields a denial with `failed: true`. Check the harness's abort signal to distinguish cancellation from a service error. The stage rejects critical risk even if the model allows it. For a model denial, `denyingVerdict(record)` exposes the structured verdict.
 
 The reviewer policy adapts work from [OpenAI Codex](https://github.com/openai/codex). See the [Apache 2.0 license](src/agent-kit/model-reviewer/CODEX-LICENSE) and [notice](src/agent-kit/model-reviewer/CODEX-NOTICE).

@@ -47,6 +47,17 @@ async function changed(path: string, value: unknown): Promise<unknown> {
 }
 
 describe("parseReview", () => {
+	it.each([
+		[{ outcome: "ask", question: { prompt: "Why?" } }, "review.question.choices"],
+		[{ outcome: "deny" }, "review.steps.outcome.reason"],
+		[{ outcome: "approve", access: NO_GRANTS }, "review.steps.outcome.reason"],
+	] as const)("turns an invalid stage reply into a restorable failure (%j)", async (reply, field) => {
+		const malformed = { ...broken, onError: "deny" as const, review: () => reply } as unknown as Stage;
+		const result = await review(WRITE, [malformed], CONTEXT);
+		expect(result).toMatchObject({ status: "denied", failed: true, reason: expect.stringContaining(field) });
+		expect(parseReview(JSON.parse(JSON.stringify(result)))).toEqual(result);
+	});
+
 	it("rejects blank or repeated stage IDs and inconsistent saved choices", async () => {
 		for (const [path, value] of [
 			["stage", ""],

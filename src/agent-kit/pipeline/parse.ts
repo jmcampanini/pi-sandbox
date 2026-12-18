@@ -1,4 +1,4 @@
-import type { Question, Review } from "./review.ts";
+import type { Ask, Outcome, Question, Review } from "./review.ts";
 
 type Check = (value: unknown, at: string) => void;
 
@@ -121,16 +121,26 @@ const review = oneOf("status", {
 	waiting: object({ ...base, status: is("waiting"), stage: string, question }),
 });
 
-export function checkStageIds(ids: string[]): void {
-	if (ids.some((id) => !id.trim()) || new Set(ids).size !== ids.length)
-		throw new Error("Each stage needs a unique ID that is not blank so questions can be resumed.");
+export function checkStageIds(ids: string[], at = "review.stages"): void {
+	if (ids.some((id) => typeof id !== "string" || !id.trim()) || new Set(ids).size !== ids.length)
+		invalid(at, "requires a unique ID for each stage, with no blank IDs");
 }
 
-export function checkQuestion({ choices, note }: Question): void {
+function checkQuestion({ choices, note }: Question): void {
 	const ids = new Set(choices.map(({ id }) => id));
 	if (ids.size !== choices.length || choices.some(({ id }) => !id.trim()))
 		invalid("review.question.choices", "must have unique nonblank IDs");
 	if (note?.with?.some((id) => !ids.has(id))) invalid("review.question.note.with", "refers to an unknown choice");
+}
+
+/** A stage must produce a reply that can be saved and restored. */
+export function checkReply(reply: Ask | Outcome): void {
+	if (reply?.outcome === "ask") {
+		question(reply.question, "review.question");
+		checkQuestion(reply.question);
+	} else {
+		outcome(reply, "review.steps.outcome");
+	}
 }
 
 /**
@@ -146,6 +156,6 @@ export function parseReview(value: unknown): Review {
 		stages.push(record.stage);
 		checkQuestion(record.question);
 	}
-	checkStageIds(stages);
+	checkStageIds(stages, "review.steps");
 	return record;
 }

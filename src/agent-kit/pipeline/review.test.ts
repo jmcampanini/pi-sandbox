@@ -89,6 +89,24 @@ async function waitingAt(stages: readonly Stage[]): Promise<Waiting> {
 }
 
 describe("review", () => {
+	it("rejects invalid failure settings before a malformed denial can pass to a later stage", async () => {
+		const first = stage("first", { outcome: "pass" });
+		for (const invalid of [{ onError: "Deny" }, { advisory: "no" }, { review: undefined }]) {
+			const reviewer = { ...stage("guard", { outcome: "deny" } as Reply), ...invalid } as Stage;
+			await expect(review(REQUEST, [first, reviewer, sandbox()], CONTEXT)).rejects.toThrow("Stage guard requires");
+		}
+		expect(first.saw).toHaveLength(0);
+	});
+
+	it("rejects malformed and contradictory answers before invoking the reviewer", async () => {
+		const human = asker("human");
+		const pending = await waitingAt([human]);
+		for (const bad of [null, "yes", { choice: "yes", unanswered: "nobody" }, { choice: "no", text: 5 }] as unknown[]) {
+			await expect(resume(pending, bad as Answer, [human], CONTEXT)).rejects.toThrow(/answer/);
+		}
+		expect(human.answers).toEqual([undefined]);
+	});
+
 	it("never passes an unlisted or missing choice to the reviewer", async () => {
 		const human = asker("human");
 		const waiting = await waitingAt([human]);

@@ -1,5 +1,5 @@
 import { type Edit, type Grant, matchesFileGrant, type Policy } from "../../engine/index.ts";
-import { checkQuestion, checkStageIds } from "./parse.ts";
+import { checkReply, checkStageIds } from "./parse.ts";
 
 export type { Edit };
 
@@ -143,9 +143,13 @@ export async function resume<Context extends ReviewContext>(
 	const asked = stages.findIndex((stage) => stage.id === waiting.stage);
 	if (asked === -1) throw new Error(`Cannot resume review because stage ${waiting.stage} is missing.`);
 	const { choices } = waiting.question;
+	if (!answer || typeof answer !== "object" || Array.isArray(answer)) throw new Error("Expected an answer object.");
 	if ("unanswered" in answer) {
+		if ("choice" in answer || "text" in answer) throw new Error("An unanswered question cannot include an answer.");
 		if (answer.unanswered !== "dismissed" && answer.unanswered !== "nobody")
 			throw new Error("An unanswered question must be dismissed or have nobody to ask.");
+	} else if (answer.text !== undefined && typeof answer.text !== "string") {
+		throw new Error("Expected answer text to be a string.");
 	} else if (choices.length === 0) {
 		if (answer.choice !== undefined || typeof answer.text !== "string")
 			throw new Error("The waiting review requires a text answer.");
@@ -183,6 +187,12 @@ async function runFrom<Context>(
 	answer: Answer | undefined,
 ): Promise<Review> {
 	checkStageIds(stages.map(({ id }) => id));
+	for (const stage of stages) {
+		if (stage.onError !== "deny" && stage.onError !== "pass")
+			throw new Error(`Stage ${stage.id} requires onError to be "deny" or "pass".`);
+		if (typeof stage.advisory !== "boolean") throw new Error(`Stage ${stage.id} requires a boolean advisory flag.`);
+		if (typeof stage.review !== "function") throw new Error(`Stage ${stage.id} requires a review function.`);
+	}
 	const { action, access } = request;
 	if (action.kind !== "run" && !matchesFileGrant(access, action.kind, action.path))
 		throw new Error(
@@ -195,7 +205,6 @@ async function runFrom<Context>(
 		const given = index === first ? answer : undefined;
 		const { outcome: reply, failed } = await outcomeOf(stage, request, steps, context, given);
 		if (reply.outcome === "ask") {
-			checkQuestion(reply.question);
 			return { request, steps, status: "waiting", stage: stage.id, question: reply.question };
 		}
 
@@ -241,7 +250,9 @@ async function outcomeOf<Context>(
 	answer: Answer | undefined,
 ): Promise<{ outcome: Outcome | Ask; failed: boolean }> {
 	try {
-		return { outcome: await stage.review(request, steps, context, answer), failed: false };
+		const outcome = await stage.review(request, steps, context, answer);
+		checkReply(outcome);
+		return { outcome, failed: false };
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
 		const denies = stage.onError === "deny" && !stage.advisory;
