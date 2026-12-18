@@ -10,9 +10,10 @@ const LIMITS: QuestionLimits = {
 	notes: 5,
 };
 
+const CONTEXT = { policy: { network: false, unixSockets: false, paths: [] } };
 const ask = (request: ReviewRequest, steps: Step[] = [], limits?: QuestionLimits) =>
-	human({ questionLimits: limits }).review(request, steps);
-const answer = (request: ReviewRequest, given: Answer) => human().review(request, [], given);
+	human({ questionLimits: limits }).review(request, steps, CONTEXT);
+const answer = (request: ReviewRequest, given: Answer) => human().review(request, [], CONTEXT, given);
 
 const left = (stage: string, data: number): Step => ({ stage, outcome: { outcome: "pass", data } });
 

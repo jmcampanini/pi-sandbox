@@ -1,77 +1,141 @@
 # pi-sandbox
 
-An experimental sandbox for coding agents on Linux and macOS. The host owns sessions, settings and approval decisions. It can use either library entry point.
+An experimental sandbox for coding agents on Linux and macOS.
 
-- [Engine](src/engine/index.ts) prepares and executes programs and file operations under an explicit policy and a grant for one execution. It enforces filesystem, IP network and Unix socket restrictions using Bubblewrap on Linux or Seatbelt on macOS.
-- [Convenience](src/convenience/index.ts) translates reviewed actions into engine operations. It provides configuration path handling, shell invocation, permission comparisons and diagnostic interpretation. The package root exports the same API.
-- [Pi extension](extensions/sandbox/README.md) is a separate harness integration.
+- The [engine](src/engine/index.ts) enforces sandbox policies and executes operations.
+- [Agent Kit](src/agent-kit/index.ts) provides the building blocks for reviewing and executing agent actions. The package root re-exports Agent Kit. Its optional [model reviewer](src/agent-kit/model-reviewer/index.ts) has a separate entry point.
+- The harness owns sessions, identity, persistence, user interaction and approval decisions.
+
+This private package exports TypeScript source. Use a TypeScript loader or link the checkout into a runtime that supports the source files. For typechecking the examples, use TypeScript with NodeNext module resolution, `allowImportingTsExtensions` and `noEmit`.
 
 
 ## Engine
 
-On Linux, install a system copy of Bubblewrap in `/usr/bin`, `/bin` or `/usr/local/bin`. The launcher and its parent directories must be owned by root and only writable by root.
+On Linux, install Bubblewrap in `/usr/bin`, `/bin` or `/usr/local/bin`. Its executable and parent directories must be owned by root and only writable by root. The kernel must allow user namespaces. On macOS the engine uses Seatbelt through `/usr/bin/sandbox-exec`.
 
-Create one engine and supply the current policy on each call. Use absolute paths with symbolic links resolved. Each policy path must exist and appear only once. Paths outside any rule default to read access. A more specific rule can override its parent within the limits of ancestor locks. Only read and deny rules can be locked.
+Create one engine and inspect `engine.limitations` before accepting work. Creation rejects if no supported sandbox is available. Supply the current policy on every call. Policy paths must be unique, absolute, normalized, exist on disk and have symbolic links resolved. Ordinary paths default to read access. A more specific rule can override its parent. A locked `deny` or `read` rule caps the access of all descendants, even under a grant.
 
 ```ts
 import { realpathSync } from "node:fs";
 import { createEngine, NO_GRANTS, type Policy } from "@jmcampanini/pi-sandbox/engine";
 
 const engine = await createEngine();
+console.log(engine.limitations);
 const cwd = realpathSync(".");
 const policy: Policy = {
   network: false,
   unixSockets: false,
-  paths: [{ path: cwd, mode: "write" }],
+  paths: [{ path: cwd, mode: "read" }],
 };
 const operation = { kind: "run", argv: ["/bin/pwd"], cwd } as const;
-const check = await engine.prepare(policy, operation, NO_GRANTS);
-if (check.is === "ready") {
-  const result = await engine.execute(policy, operation, NO_GRANTS);
-  if (result.is === "completed") {
+const check = await engine.checkAccess(policy, operation, NO_GRANTS);
+if (check.status === "within-policy") {
+  const result = await engine.execute(policy, operation, NO_GRANTS, { env: {}, timeoutSeconds: 5 });
+  if (result.status === "completed") {
     console.log(result.exitCode, new TextDecoder().decode(result.stdout));
+  } else if (result.status === "failed" || result.status === "refused") {
+    console.error(result.reason.code, result.reason.message);
   } else {
-    console.error(result.reason);
+    console.error(result.status, result.stdoutBytes, result.stderrBytes);
   }
 }
 ```
 
-Preparation reports `ready`, `needs-access` with the additional grant, or `refused` with a reason. For programs, supply the requested access explicitly. Preparation cannot predict which files a program will use. For file operations, the engine determines what the target needs. Only pass a grant to execution after authorizing it. Execution checks the current policy again.
+`checkAccess` checks the operation and requested permissions without running it. It cannot predict what an arbitrary program will try to do. Request extra command access explicitly, for example `{ ...NO_GRANTS, network: true }`. For a file operation the engine computes the access the target needs.
 
-- `run` takes an argument vector and working directory. A nonzero exit is a completed run. Standard output and standard error are separate byte streams.
-- `read` returns bytes in `stdout`.
-- `write` takes `Uint8Array` content and creates or overwrites one file. Its parent directory must exist.
-- `edit` takes an array of `{ oldText, newText }` replacements. Each match must be unique and disjoint in the original UTF-8 text. The helper preserves the byte order mark and line endings. Edits are best effort with concurrent writers.
+| Access check | What the caller can do |
+| --- | --- |
+| `within-policy` | The current policy covers this operation and request. Apply any harness review rules before execution. |
+| `needs-grant` | Ask a reviewer about `check.grant`. Pass only authorized access to execution. |
+| `refused` | Inspect `reason.code` for a policy or enforcement problem such as `locked`, `missing_policy_path` or `redirected_path`. |
+| `failed` | Inspect the operational error, such as `missing_path` for a missing input file or parent directory. |
 
-A grant contains `network`, `unixSockets`, `read` and `write`. Granting IP networking includes reachable private networks and host services. Unix socket access permits connections to visible socket files even on read-only mounts. Services behind these sockets can act with their own authority. Treat the two permissions independently. A file grant names only the target file.
+`execute` checks the current policy and paths again. A grant supplies extra access for that call. It contains `network`, `unixSockets`, `read` and `write`. A file grant names exactly the target. To create a file, the engine gives its sandboxed helper access to the existing parent directory. The helper performs only the requested operation.
 
-Check preparation's `limitations` for `host_process_visibility`. On Linux the engine uses a private `/proc` when available. If the kernel refuses one, including in some Sysbox environments, the sandbox can use the host's `/proc` read-only. Sandboxed processes can then see host process information.
+- `run` takes an argument vector and working directory. Commands inherit the host environment unless you supply `env`. Pass a minimal environment to keep secrets out. Use an explicit executable path for a preflight availability check. Bare names resolve inside the sandbox using `PATH`. A nonzero exit, including a failed name lookup, still returns `completed`.
+- `read` returns the complete file as bytes in `stdout`.
+- `write` takes `Uint8Array` content and creates or overwrites one file.
+- `edit` takes `{ oldText, newText }` replacements. Each must match exactly once in the original UTF-8 text without overlapping another edit. The helper preserves the byte order mark and line endings. A failed match leaves the file unchanged. Diagnostics include the path and zero-based `editIndex`, plus `occurrences` for ambiguity or `conflictingIndex` for overlap. Concurrent edits are best effort.
+
+Both APIs return the same execution result. A refusal or failure includes a typed `reason`. A completed command has an `exitCode`. A cancellation via `signal` or a deadline via `timeoutSeconds` returns `cancelled` or `timed-out` with partial output.
+
+For commands, `onOutput` and `onErrorOutput` receive live chunks. With or without callbacks, `stdout` and `stderr` each retain up to 1 MiB. Longer streams keep the first and last 512 KiB joined without a marker. Check `stdoutTruncated` and `stderrTruncated` before treating those bytes as complete. The split can cut a UTF-8 character. `stdoutBytes` and `stderrBytes` count all bytes received.
 
 
-## Convenience library
+## Platform limits
 
-The [review pipeline](src/convenience/pipeline) asks stages in order and can pause for a human answer. The [model reviewer](src/convenience/model-reviewer) assesses risk and user authorization from evidence supplied by the host.
+- `network` enables IP networking, including reachable private networks and host services. `unixSockets` independently allows connections to visible Unix sockets, including on read-only mounts. Services behind them can act with their own authority. Enabling both on Linux also exposes host abstract sockets. Neither option filters destinations.
+- Linux uses a PID namespace and normally mounts a private `/proc`. If the kernel specifically refuses that mount, the engine can inherit the host's `/proc` read-only. In that case and on macOS, `engine.limitations` includes `host_process_visibility`.
+- The runner stops the process group when the foreground program exits. On macOS a detached descendant can outlive the call and retain access. The engine reports `best_effort_descendant_cleanup` there.
+- Linux uses a private `/dev`. The macOS profile permits device writes by default. On Linux, mounts that hold protected paths in place can also prevent renames across mount boundaries.
+
+
+## Agent Kit
+
+The following examples use the engine, policy and working directory above. Agent Kit accepts a shell command for `run` and UTF-8 text for `write`. It also provides `pinPath` and `redirected` for configuration paths. The optional `blockHint` interprets command diagnostics and can be mistaken.
+
+The harness chooses the stages and their order. Here, `sandbox()` approves requests without extra access. The remaining requests go to `human()`. The example workspace is read-only, so the write waits for a decision.
 
 ```ts
-import { prepare, review, sandbox, human, execute } from "@jmcampanini/pi-sandbox/convenience";
+import {
+  checkAccess, execute, human, parseReview, resume, review, sandbox, type Answer,
+} from "@jmcampanini/pi-sandbox/agent-kit";
 
-const target = `${cwd}/report.txt`;
-const action = { kind: "write", path: target, content: "report\n" } as const;
-const check = await prepare(policy, action, NO_GRANTS, { engine });
-if (check.is === "refused") throw new Error(check.reason.message);
-
-const access = check.is === "needs-access" ? check.grant : NO_GRANTS;
 const stages = [sandbox(), human()];
-const record = await review({ id: "report", action, access }, stages);
-if (record.state.is === "waiting") {
-  console.log(record.state.question);
-} else if (record.state.is === "approved") {
-  await execute(policy, { ...record, state: record.state }, { engine });
+const action = { kind: "write", path: `${cwd}/report.txt`, content: "report\n" } as const;
+const access = await checkAccess(policy, action, NO_GRANTS, { engine });
+if (access.status === "refused" || access.status === "failed") {
+  throw new Error(access.reason.message);
+}
+const request = { action, access: access.status === "needs-grant" ? access.grant : NO_GRANTS };
+const record = await review(request, stages, { policy });
+if (record.status === "waiting") {
+  console.log(record.question);
+  // Store JSON.stringify(record) under the harness's own call ID.
+} else if (record.status === "approved") {
+  console.log(await execute(policy, record, { engine }));
+} else {
+  console.error(record.by, record.reason);
 }
 ```
 
-The example uses the engine, policy and working directory from the first example. A host can store a waiting record, then call `resume(record, answer, stages)` with the user's answer and the same stage IDs. Only execute an approved record. Store review records as trusted data. They include the full action, proposed contents and text replacements.
+Store reviews in trusted storage. They can contain full file contents, commands and reviewer decisions. `parseReview` validates the structure of a decoded JSON value and throws on malformed or obsolete records. It cannot authenticate an approval. If validation fails, discard the record and start a new review.
 
-Convenience actions use shell commands and UTF-8 strings for writes. The adapter returns combined output or streams it to `onOutput`. A refusal throws `Refused`. The optional `blockHint` interprets command diagnostics and can be mistaken.
+```ts
+async function answerReview(saved: string, answer: Answer, currentPolicy: Policy) {
+  const waiting = parseReview(JSON.parse(saved));
+  if (waiting.status !== "waiting") throw new Error("This review is no longer waiting.");
+  const next = await resume(waiting, answer, stages, { policy: currentPolicy });
+  if (next.status === "approved") return execute(currentPolicy, next, { engine });
+  if (next.status === "denied") return next.reason;
+  return next; // Store the new waiting record and present its question.
+}
+```
 
-The reviewer policy adapts work from [OpenAI Codex](https://github.com/openai/codex). See the [Apache 2.0 license](src/convenience/model-reviewer/CODEX-LICENSE) and [notice](src/convenience/model-reviewer/CODEX-NOTICE).
+Pass the selected choice ID as `{ choice: "approve" }` or `{ choice: "deny", text: "..." }`. A dismissed question uses `{ unanswered: "dismissed" }`. Resume with the same stage IDs and current context. Completed stages do not run again. If a policy change should invalidate earlier decisions, start a fresh review. The harness must prevent duplicate execution.
+
+Place `rules({ rules })` before `sandbox()` to enforce command denials even for routine requests. An approving rule can give a command more access than it requested. Stages that pass leave the decision to later stages. If no stage decides, the pipeline denies the request.
+
+
+## Optional model reviewer
+
+Import the model stage separately. Supply the model and the user's additional review rules when building the stage. The harness supplies fresh evidence and a connection on each review.
+
+```ts
+import { model, type ReviewerHost } from "@jmcampanini/pi-sandbox/agent-kit/model-reviewer";
+
+const reviewer = model({
+  model: { provider: "local", id: "reviewer" },
+  additionalRules: ["Deny writes to generated files."],
+});
+
+function reviewWithHost(host: ReviewerHost) {
+  return review(request, [sandbox(), reviewer], { policy, host });
+}
+```
+
+- `host.evidence()` supplies events oldest first, excluding the pending call. Use `user` for the person's own prompts and `unverified-user` for injected messages. Tool calls have a tool name and one line of JSON input. Tool results include the tool name and output.
+- `host.connect(model)` returns an async function taking a prompt and abort signal. Send `prompt.system` as the system message and `prompt.userMessageParts` in order as a single user message. Return the model's text. The verdict needs `outcome`, `risk_level`, `user_authorization` and `rationale`.
+- Implement `host.progress(message)` for status updates and supply `host.cancelled` for cancellation. The stage rejects critical risk even if the model allows it. For a model denial, `denyingVerdict(record)` exposes the structured verdict.
+
+The reviewer policy adapts work from [OpenAI Codex](https://github.com/openai/codex). See the [Apache 2.0 license](src/agent-kit/model-reviewer/CODEX-LICENSE) and [notice](src/agent-kit/model-reviewer/CODEX-NOTICE).

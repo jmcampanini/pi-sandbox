@@ -3,10 +3,10 @@ import { clipMiddle, type EvidenceEntry, showEvidence, tokens } from "./evidence
 import { policy } from "./policy.ts";
 import { actionName, type ReviewRequest, type Step } from "../pipeline/review.ts";
 
-/** One request to the reviewing model. `parts` are the pieces of a single user message, in order. */
+/** One request to the reviewing model. `userMessageParts` are the pieces of a single user message, in order. */
 export interface ReviewPrompt {
 	system: string;
-	parts: string[];
+	userMessageParts: string[];
 }
 
 /** An action is never shortened for review, so one over this size cannot be reviewed at all. */
@@ -44,7 +44,12 @@ export function reviewPrompt(input: {
 
 	return {
 		system: policy(input.rules),
-		parts: [transcript(input.evidence), ...notes(input.steps), currentPolicy(input.policy), plannedAction(request)],
+		userMessageParts: [
+			transcript(input.evidence),
+			...notes(input.steps),
+			currentPolicy(input.policy),
+			plannedAction(request),
+		],
 	};
 }
 

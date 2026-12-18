@@ -1,5 +1,6 @@
 import { RUNTIME } from "./backend.ts";
 import { applyEdits } from "./edit.ts";
+import type { Failure } from "./operations.ts";
 
 type FileOperation = "read" | "write" | "edit";
 
@@ -72,7 +73,8 @@ const run = async () => {
 	}
 };
 run().catch((error) => {
-	process.stderr.write(JSON.stringify({ code: error.code, message: error.message }));
+	const { code, message, editIndex, conflictingIndex, occurrences } = error;
+	process.stderr.write(JSON.stringify({ code, message, editIndex, conflictingIndex, occurrences }));
 	process.exitCode = 1;
 });
 `;
@@ -82,11 +84,29 @@ export function helperProgram(operation: FileOperation, path: string): string[] 
 	return [RUNTIME, "-e", SCRIPT, operation, path];
 }
 
-/** The error the helper reported, with its code, as a file operation in this process would have thrown it. */
-export function failure(said: string): Error {
+export function failure(said: string, path: string): Failure {
 	try {
-		const { code, message } = JSON.parse(said) as { code?: unknown; message?: unknown };
-		if (typeof message === "string") return Object.assign(new Error(message), typeof code === "string" ? { code } : {});
+		const { code, message, editIndex, conflictingIndex, occurrences } = JSON.parse(said) as Record<string, unknown>;
+		if (typeof message === "string") {
+			if (typeof editIndex === "number") {
+				if (code === "edit_not_found" || code === "invalid_edit") return { code, message, path, editIndex };
+				if (code === "edit_ambiguous" && typeof occurrences === "number") {
+					return { code, message, path, editIndex, occurrences };
+				}
+				if (code === "edit_overlap" && typeof conflictingIndex === "number") {
+					return { code, message, path, editIndex, conflictingIndex };
+				}
+			}
+			if (code === "invalid_edit") return { code, message, path };
+			if (typeof code === "string") {
+				return { code: code === "ENOENT" ? "missing_path" : "filesystem", causeCode: code, message, path };
+			}
+			return { code: "filesystem", message, path };
+		}
 	} catch {}
-	return new Error(`The sandbox could not run the file operation. ${said.trim() || "It ended with no message."}`);
+	return {
+		code: "execution",
+		path,
+		message: `The sandbox could not run the file operation. ${said.trim() || "It ended with no message."}`,
+	};
 }

@@ -1,4 +1,4 @@
-import { NO_GRANTS, type Grant, type Policy, type PathRule } from "../../engine/index.ts";
+import { NO_GRANTS, type Grant, type PathRule } from "../../engine/index.ts";
 import { covers, intersectAccess } from "./access.ts";
 import { stage, type Stage, type StageOptions, type Outcome } from "./review.ts";
 import { readCommandLine } from "./shell.ts";
@@ -52,10 +52,9 @@ function name(rule: Rule): string {
 	return rule.words.join(" ");
 }
 
-export function rules(options: StageOptions & { rules: readonly Rule[]; policy: Policy }): Stage {
-	return stage("rules", options, ({ action, access }) =>
-		action.kind === "run"
-			? reviewWithRules(options.rules, action.command, access, options.policy.paths)
-			: { outcome: "pass" },
+/** Reads the path rules of the policy each call is reviewed under, so one stage serves every call. */
+export function rules(options: StageOptions & { rules: readonly Rule[] }): Stage {
+	return stage("rules", options, ({ action, access }, _steps, { policy }) =>
+		action.kind === "run" ? reviewWithRules(options.rules, action.command, access, policy.paths) : { outcome: "pass" },
 	);
 }

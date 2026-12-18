@@ -1,5 +1,5 @@
 import { isAbsolute, resolve, sep } from "node:path";
-import { Refusal } from "./operations.ts";
+import { OperationError, RefusalError } from "./operations.ts";
 
 export type PathMode = "deny" | "read" | "write";
 export type PathRule =
@@ -50,9 +50,12 @@ export function modeAt(permissions: readonly Permission[], path: string): PathMo
 	return closest?.mode ?? "read";
 }
 
-export function checkAbsolute(path: string): void {
+export function checkAbsolute(path: string, code: "invalid_policy" | "invalid_grant" | "invalid_operation"): void {
 	if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0") || resolve(path) !== path) {
-		throw new Refusal({ code: "invalid_policy", message: `Expected a normalized absolute path, got ${path}` });
+		const message = `Expected a normalized absolute path, got ${path}`;
+		const detail = typeof path === "string" ? { message, path } : { message };
+		if (code === "invalid_operation") throw new OperationError({ code, ...detail });
+		throw new RefusalError({ code, ...detail });
 	}
 }
 
@@ -68,18 +71,18 @@ function ceiling(paths: readonly PathRule[], path: string): PathMode {
 
 function validateRule(rule: Permission & { locked?: boolean }): void {
 	if (!rule || typeof rule !== "object")
-		throw new Refusal({ code: "invalid_policy", message: "Expected a path rule." });
+		throw new RefusalError({ code: "invalid_policy", message: "Expected a path rule." });
 	const { path, mode, locked } = rule;
-	checkAbsolute(path);
+	checkAbsolute(path, "invalid_policy");
 	if (
 		typeof mode !== "string" ||
 		!Object.hasOwn(REACH, mode) ||
 		(locked !== undefined && typeof locked !== "boolean")
 	) {
-		throw new Refusal({ code: "invalid_policy", path, message: `Invalid path rule for ${path}.` });
+		throw new RefusalError({ code: "invalid_policy", path, message: `Invalid path rule for ${path}.` });
 	}
 	if (mode === "write" && locked) {
-		throw new Refusal({ code: "invalid_policy", path, message: `A write rule cannot be locked: ${path}` });
+		throw new RefusalError({ code: "invalid_policy", path, message: `A write rule cannot be locked: ${path}` });
 	}
 }
 
@@ -91,13 +94,17 @@ const isArray: (value: unknown) => boolean = Array.isArray;
 
 function validatePolicy(policy: Policy): void {
 	if (!policy || !checkFlags(policy) || !isArray(policy.paths)) {
-		throw new Refusal({ code: "invalid_policy", message: "A policy requires network, unixSockets and paths." });
+		throw new RefusalError({ code: "invalid_policy", message: "A policy requires network, unixSockets and paths." });
 	}
 	const seen = new Set<string>();
 	for (const rule of policy.paths) {
 		validateRule(rule);
 		if (seen.has(rule.path)) {
-			throw new Refusal({ code: "duplicate_path", path: rule.path, message: `Duplicate policy path: ${rule.path}` });
+			throw new RefusalError({
+				code: "duplicate_path",
+				path: rule.path,
+				message: `Duplicate policy path: ${rule.path}`,
+			});
 		}
 		seen.add(rule.path);
 	}
@@ -115,9 +122,12 @@ export function compilePolicy(policy: Policy): EffectivePolicy {
 
 export function validateGrant(grant: Grant): void {
 	if (!grant || !checkFlags(grant) || !isArray(grant.write) || !isArray(grant.read)) {
-		throw new Refusal({ code: "invalid_grant", message: "A grant requires network, unixSockets, read and write." });
+		throw new RefusalError({
+			code: "invalid_grant",
+			message: "A grant requires network, unixSockets, read and write.",
+		});
 	}
-	for (const path of [...grant.read, ...grant.write]) checkAbsolute(path);
+	for (const path of [...grant.read, ...grant.write]) checkAbsolute(path, "invalid_grant");
 }
 
 export function hasGrant(grant: Grant): boolean {
@@ -145,7 +155,7 @@ export function applyGrant(policy: Policy, base: EffectivePolicy, grant: Grant) 
 	for (const mode of ["write", "read"] as const) {
 		for (const { path } of shallowFirst(grant[mode].map((path) => ({ path })))) {
 			if (REACH[mode] > REACH[ceiling(policy.paths, path)]) {
-				throw new Refusal({ code: "locked", path, message: `${path} is locked in the sandbox.` });
+				throw new RefusalError({ code: "locked", path, message: `${path} is locked in the sandbox.` });
 			}
 			if (REACH[modeAt([...rules.values()], path)] >= REACH[mode]) continue;
 			additional[mode].push(path);

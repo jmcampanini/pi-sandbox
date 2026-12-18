@@ -1,12 +1,14 @@
 export { createEngine, type Engine } from "./engine.ts";
 export {
+	type AccessCheck,
 	type Edit,
 	type ExecutionOptions,
 	type ExecutionResult,
 	type Failure,
 	type Limitation,
 	type Operation,
-	type Preparation,
+	type Output,
+	type Refusal,
 } from "./operations.ts";
 export {
 	type Grant,

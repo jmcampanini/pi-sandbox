@@ -70,7 +70,7 @@ describe.skipIf(noSandbox)("a launch", () => {
 	const sandboxed = async (
 		argv: string[],
 		under: EffectivePolicy,
-		options: { timeout?: number; signal?: AbortSignal } = {},
+		options: { timeoutSeconds?: number; signal?: AbortSignal } = {},
 	): Promise<{ exitCode: number; output: string }> => {
 		if ("problem" in backend) throw backend.problem;
 		const chunks: Buffer[] = [];
@@ -287,7 +287,9 @@ describe.skipIf(noSandbox)("a launch", () => {
 		])("stops a job that is $kind when the program exits, and keeps the program's exit code", async (the) => {
 			const began = Date.now();
 
-			const result = await sandboxed(withJob(the.noisy, the.detached, exitOnceBeating), policy(), { timeout: 60 });
+			const result = await sandboxed(withJob(the.noisy, the.detached, exitOnceBeating), policy(), {
+				timeoutSeconds: 60,
+			});
 
 			expect(result.exitCode).toBe(7);
 			expect(Date.now() - began).toBeLessThan(20_000);
@@ -296,7 +298,7 @@ describe.skipIf(noSandbox)("a launch", () => {
 		});
 
 		it("stops the job with the program at the timeout", async () => {
-			const stopped = sandboxed(withJob(true, stopsOtherGroups, stay), policy(), { timeout: 2 });
+			const stopped = sandboxed(withJob(true, stopsOtherGroups, stay), policy(), { timeoutSeconds: 2 });
 
 			await expect(stopped).rejects.toEqual(new RunStopped("timeout", 2));
 			expect(await stoppedBeating()).toBe(true);

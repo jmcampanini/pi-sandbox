@@ -1,6 +1,7 @@
 import { NO_GRANTS } from "../../engine/index.ts";
 import { describe, expect, it } from "vitest";
-import { type Rule, reviewWithRules } from "./rules.ts";
+import { PLAIN } from "./fixtures.ts";
+import { type Rule, reviewWithRules, rules } from "./rules.ts";
 
 const NETWORK = { network: true, unixSockets: false, write: [], read: [] };
 const RULES: Rule[] = [
@@ -123,4 +124,15 @@ it.each([
 	};
 	const rules: Rule[] = [{ words: ["npm", "install"], outcome: "approve", access }];
 	expect(reviewWithRules(rules, "npm install", access, [{ path: "/cache", mode, locked }])).toMatchObject({ outcome });
+});
+
+it("checks each call against the policy that call is reviewed under", async () => {
+	const access = { network: false, unixSockets: false, write: ["/cache"], read: [] };
+	const stage = rules({ rules: [{ words: ["npm", "install"], outcome: "approve", access }] });
+	const request = { ...PLAIN, access };
+	const open = { network: false, unixSockets: false, paths: [] };
+	const locked = { ...open, paths: [{ path: "/cache", mode: "read" as const, locked: true }] };
+
+	expect(await stage.review(request, [], { policy: open })).toMatchObject({ outcome: "approve" });
+	expect(await stage.review(request, [], { policy: locked })).toEqual({ outcome: "pass" });
 });

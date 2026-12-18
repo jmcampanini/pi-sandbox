@@ -38,7 +38,7 @@ describe("run", () => {
 		const result = await run(sh(withJob(job, "echo done; exit 7")), {
 			cwd: process.cwd(),
 			onOutput: output.onOutput,
-			timeout: 30,
+			timeoutSeconds: 30,
 		});
 
 		expect(result).toEqual({ exitCode: 7 });
@@ -94,7 +94,7 @@ describe("run", () => {
 		const stopped = run(sh(withJob("sleep 60", "sleep 60")), {
 			cwd: process.cwd(),
 			onOutput: output.onOutput,
-			timeout: 0.5,
+			timeoutSeconds: 0.5,
 		});
 
 		await expect(stopped).rejects.toEqual(new RunStopped("timeout", 0.5));

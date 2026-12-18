@@ -53,14 +53,14 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 
 	const command = (script: string): Operation => ({ kind: "run", argv: ["/bin/sh", "-c", script], cwd: project });
 
-	it("revalidates paths after preparation", async () => {
+	it("revalidates paths after checking access", async () => {
 		const folder = join(project, ".host");
 		const op = command("touch started");
-		expect(await engine.prepare(policy, op, NO_GRANTS)).toMatchObject({ is: "ready" });
+		expect(await engine.checkAccess(policy, op, NO_GRANTS)).toMatchObject({ status: "within-policy" });
 		rmSync(folder, { recursive: true });
 		symlinkSync(outside, folder);
 		expect(await engine.execute(policy, op, NO_GRANTS)).toMatchObject({
-			is: "refused",
+			status: "refused",
 			reason: { code: "redirected_path", path: folder },
 		});
 		expect(existsSync(join(project, "started"))).toBe(false);
@@ -71,7 +71,7 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 			`echo made > made.txt && cat "../outside/reader's notes.txt" && echo taken > ../outside/taken.txt`,
 		);
 		const result = await engine.execute(policy, op, NO_GRANTS);
-		if (result.is !== "completed") throw Error(result.reason.message);
+		if (result.status !== "completed") throw Error(JSON.stringify(result));
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stdout.toString()).toBe("kept outside\n");
 		expect(result.stderr.toString()).toContain("taken.txt");
@@ -79,9 +79,111 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		expect(existsSync(join(outside, "taken.txt"))).toBe(false);
 	});
 
+	it("streams both complete command outputs and keeps the first and last 512 KiB of each", async () => {
+		const head = Buffer.alloc(524288, 0x41);
+		const tail = Buffer.alloc(524288, 0x42);
+		const full = Buffer.concat([head, Buffer.alloc(700001, 0x43), tail]);
+		writeFileSync(join(project, "large"), full);
+		const stdout: Buffer[] = [];
+		const stderr: Buffer[] = [];
+		const result = await engine.execute(policy, command("cat large; printf x >&2; cat large >&2"), NO_GRANTS, {
+			onOutput: (chunk) => stdout.push(chunk),
+			onErrorOutput: (chunk) => stderr.push(chunk),
+		});
+		expect(Buffer.concat(stdout).equals(full)).toBe(true);
+		expect(Buffer.concat(stderr).equals(Buffer.concat([Buffer.from("x"), full]))).toBe(true);
+		expect(result).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdoutBytes: 1748577,
+			stderrBytes: 1748578,
+			stdoutTruncated: true,
+			stderrTruncated: true,
+		});
+		if (result.status !== "completed") throw Error(result.status);
+		expect(Buffer.concat([head, tail]).equals(result.stdout)).toBe(true);
+		expect(Buffer.concat([Buffer.from("x"), head.subarray(1), tail]).equals(result.stderr)).toBe(true);
+	});
+
+	it("keeps every byte through the exact command output limit, including a partially filled tail", async () => {
+		const full = Buffer.concat([Buffer.alloc(524288, 65), Buffer.alloc(524288, 66)]);
+		const partial = Buffer.concat([Buffer.alloc(524288, 67), Buffer.of(0xff)]);
+		writeFileSync(join(project, "full"), full);
+		writeFileSync(join(project, "partial"), partial);
+		const result = await engine.execute(policy, command("cat full; cat partial >&2"), NO_GRANTS);
+		expect(result).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdoutBytes: 1_048_576,
+			stderrBytes: 524_289,
+			stdoutTruncated: false,
+			stderrTruncated: false,
+		});
+		if (result.status !== "completed") throw Error(result.status);
+		expect(full.equals(result.stdout)).toBe(true);
+		expect(partial.equals(result.stderr)).toBe(true);
+	});
+
+	it("returns the entire file when streaming a large read", async () => {
+		const path = join(project, "large");
+		const content = Buffer.alloc(1_048_577, 0xff);
+		writeFileSync(path, content);
+		const chunks: Buffer[] = [];
+		const result = await engine.execute(policy, { kind: "read", path }, NO_GRANTS, {
+			onOutput: (chunk) => chunks.push(chunk),
+		});
+		expect(result).toMatchObject({ status: "completed", stdoutBytes: 1_048_577, stdoutTruncated: false });
+		if (result.status !== "completed") throw Error(result.status);
+		expect(content.equals(result.stdout)).toBe(true);
+		expect(content.equals(Buffer.concat(chunks))).toBe(true);
+	});
+
+	it.each(["timed-out", "cancelled"] as const)("keeps partial output when %s", async (status) => {
+		const controller = new AbortController();
+		const result = await engine.execute(policy, command("printf partial; sleep 60"), NO_GRANTS, {
+			signal: controller.signal,
+			timeoutSeconds: 0.75,
+			onOutput: () => {
+				if (status === "cancelled") controller.abort();
+			},
+		});
+		expect(result).toEqual({
+			status,
+			stdout: Buffer.from("partial"),
+			stdoutBytes: 7,
+			stdoutTruncated: false,
+			stderr: Buffer.alloc(0),
+			stderrBytes: 0,
+			stderrTruncated: false,
+		});
+	});
+
+	it("starts nothing for a call already cancelled or given an invalid timeout", async () => {
+		const op = command("touch unexpected");
+		const cancelled = await engine.execute(policy, op, NO_GRANTS, { signal: AbortSignal.abort() });
+		expect(cancelled).toMatchObject({ status: "cancelled", stdoutBytes: 0, stderrBytes: 0 });
+		for (const timeoutSeconds of [0, -1, NaN, Infinity, 2_147_484]) {
+			const result = await engine.execute(policy, op, NO_GRANTS, { timeoutSeconds });
+			expect(result).toMatchObject({ status: "failed", reason: { code: "invalid_operation" } });
+		}
+		expect(existsSync(join(project, "unexpected"))).toBe(false);
+	});
+
+	it("distinguishes missing inputs from missing policy paths before and during execution", async () => {
+		const path = join(project, "gone");
+		for (const [operation, code] of [
+			[{ kind: "read", path }, "missing_path"],
+			[{ kind: "run", argv: [path], cwd: project }, "unavailable_runtime"],
+		] as const) {
+			const failed = { status: "failed", reason: { code, path, causeCode: "ENOENT" } };
+			expect(await engine.checkAccess(policy, operation, NO_GRANTS)).toMatchObject(failed);
+			expect(await engine.execute(policy, operation, NO_GRANTS)).toMatchObject(failed);
+		}
+	});
+
 	it("keeps a protected folder read-only inside a writable one", async () => {
 		const result = await engine.execute(policy, command("echo changed > .host/settings.json"), NO_GRANTS);
-		if (result.is !== "completed") throw Error(result.reason.message);
+		if (result.status !== "completed") throw Error(JSON.stringify(result));
 		expect(result.exitCode).not.toBe(0);
 		expect(existsSync(join(project, ".host/settings.json"))).toBe(false);
 	});
@@ -90,17 +192,40 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		const op = command(`cat "../outside/reader's notes.txt"`);
 		const hidden: Policy = { ...policy, paths: [...policy.paths, { path: outside, mode: "deny" }] };
 		const grant = { ...NO_GRANTS, read: [outside] };
-		expect(await engine.prepare(hidden, op, grant)).toMatchObject({ is: "needs-access", grant });
+		expect(await engine.checkAccess(hidden, op, grant)).toMatchObject({ status: "needs-grant", grant });
 		expect(await engine.execute(hidden, op, grant)).toMatchObject({
-			is: "completed",
+			status: "completed",
 			exitCode: 0,
 			stdout: Buffer.from("kept outside\n"),
 		});
 		const result = await engine.execute(hidden, op, NO_GRANTS);
-		if (result.is !== "completed") throw Error(result.reason.message);
+		if (result.status !== "completed") throw Error(JSON.stringify(result));
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stdout.byteLength).toBe(0);
-		expect(await engine.prepare(policy, op, grant)).toMatchObject({ is: "ready" });
+		expect(await engine.checkAccess(policy, op, grant)).toMatchObject({ status: "within-policy" });
+	});
+
+	it("reopens one descendant of a hidden folder up to its ancestor's read lock", async () => {
+		const hidden = join(project, "private");
+		const shared = join(hidden, "shared");
+		mkdirSync(shared, { recursive: true });
+		writeFileSync(join(shared, "note"), "visible");
+		writeFileSync(join(hidden, "other"), "secret");
+		const limited: Policy = {
+			...policy,
+			paths: [
+				{ path: project, mode: "read", locked: true },
+				{ path: hidden, mode: "deny" },
+				{ path: shared, mode: "write" },
+			],
+		};
+		const op = command("cat private/shared/note && ! cat private/other && ! echo changed > private/shared/note");
+		expect(await engine.execute(limited, op, NO_GRANTS)).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdout: Buffer.from("visible"),
+		});
+		expect(readFileSync(join(shared, "note"), "utf8")).toBe("visible");
 	});
 
 	it("retains the exact file approval when creating a new binary file", async () => {
@@ -108,7 +233,7 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		const content = Uint8Array.of(0, 255, 254, 0, 45, 128);
 		const write = { kind: "write", path: target, content } as const;
 		const grant = { ...NO_GRANTS, write: [target] };
-		expect(await engine.prepare(policy, write, NO_GRANTS)).toMatchObject({ is: "needs-access", grant });
+		expect(await engine.checkAccess(policy, write, NO_GRANTS)).toMatchObject({ status: "needs-grant", grant });
 		for (const invalid of [
 			NO_GRANTS,
 			{ ...grant, network: true },
@@ -116,35 +241,35 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 			{ ...grant, write: [outside] },
 		]) {
 			expect(await engine.execute(policy, write, invalid)).toMatchObject({
-				is: "refused",
+				status: "refused",
 				reason: { code: "invalid_grant" },
 			});
 			expect(existsSync(target)).toBe(false);
 		}
-		expect(await engine.execute(policy, write, grant)).toMatchObject({ is: "completed", exitCode: 0 });
+		expect(await engine.execute(policy, write, grant)).toMatchObject({ status: "completed", exitCode: 0 });
 		expect(await engine.execute(policy, { kind: "read", path: target }, NO_GRANTS)).toMatchObject({
-			is: "completed",
+			status: "completed",
 			stdout: Buffer.from(content),
 		});
 		expect(await engine.execute(policy, { ...write, content: Uint8Array.of(13) }, grant)).toMatchObject({
-			is: "completed",
+			status: "completed",
 			exitCode: 0,
 		});
 		expect(readFileSync(target)).toEqual(Buffer.of(13));
 	});
 
-	it("refuses implicit parent creation and obsolete exclusive writes", async () => {
+	it("fails on missing parent directories and obsolete exclusive writes", async () => {
 		const folder = join(project, "missing");
 		const write = { kind: "write", path: join(folder, "new"), content: Buffer.from("no") } as const;
 		expect(await engine.execute(policy, write, NO_GRANTS)).toMatchObject({
-			is: "refused",
-			reason: { code: "missing_path", path: folder },
+			status: "failed",
+			reason: { code: "missing_path", path: folder, causeCode: "ENOENT" },
 		});
 		expect(existsSync(folder)).toBe(false);
 		const exclusive = { ...write, path: join(project, "existing"), exclusive: true };
 		writeFileSync(exclusive.path, "keep");
 		expect(await engine.execute(policy, exclusive, NO_GRANTS)).toMatchObject({
-			is: "refused",
+			status: "failed",
 			reason: { code: "invalid_operation" },
 		});
 		expect(readFileSync(exclusive.path, "utf8")).toBe("keep");
@@ -154,32 +279,46 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		const file = join(project, "notes");
 		writeFileSync(file, "twice twice");
 		const chunks: Buffer[] = [];
-		for (const [oldText, code] of [
-			["twice", "edit_ambiguous"],
-			["missing", "edit_not_found"],
+		for (const [oldText, detail] of [
+			["twice", { code: "edit_ambiguous", occurrences: 2 }],
+			["missing", { code: "edit_not_found" }],
+			["wice t", { code: "edit_overlap", conflictingIndex: 0 }],
 		] as const) {
-			const op = { kind: "edit", path: file, edits: [{ oldText, newText: "once" }] } as const;
-			const result = await engine.execute(policy, op, NO_GRANTS, { onOutput: (chunk) => chunks.push(chunk) });
-			expect(result).toMatchObject({ is: "failed", reason: { code, path: file } });
+			const op = {
+				kind: "edit",
+				path: file,
+				edits: [
+					{ oldText: "twice ", newText: "first " },
+					{ oldText, newText: "once" },
+				],
+			} as const;
+			const result = await engine.execute(policy, op, NO_GRANTS, {
+				onOutput: (chunk) => chunks.push(chunk),
+				onErrorOutput: (chunk) => chunks.push(chunk),
+			});
+			expect(result).toMatchObject({ status: "failed", reason: { ...detail, path: file, editIndex: 1 } });
 		}
 		const malformed: unknown = { kind: "edit", path: file, edits: [null] };
-		expect(await engine.prepare(policy, malformed as Operation, NO_GRANTS)).toMatchObject({
-			is: "refused",
-			reason: { code: "invalid_edit" },
+		expect(await engine.checkAccess(policy, malformed as Operation, NO_GRANTS)).toMatchObject({
+			status: "failed",
+			reason: { code: "invalid_edit", editIndex: 0, path: file },
 		});
 		expect(chunks).toEqual([]);
 		expect(readFileSync(file, "utf8")).toBe("twice twice");
 	});
 
-	it("refuses only file operations when the policy hides the file helper", async () => {
+	it("fails only file operations when the policy hides the file helper", async () => {
 		const runtime = realpathSync(process.execPath);
 		const hidden: Policy = { ...policy, paths: [...policy.paths, { path: runtime, mode: "deny" }] };
 		const op = { kind: "read", path: join(outside, "reader's notes.txt") } as const;
-		expect(await engine.prepare(hidden, op, NO_GRANTS)).toMatchObject({
-			is: "refused",
+		expect(await engine.checkAccess(hidden, op, NO_GRANTS)).toMatchObject({
+			status: "failed",
 			reason: { code: "unavailable_runtime", path: runtime },
 		});
-		expect(await engine.execute(hidden, command("true"), NO_GRANTS)).toMatchObject({ is: "completed", exitCode: 0 });
+		expect(await engine.execute(hidden, command("true"), NO_GRANTS)).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+		});
 	});
 
 	it("refuses to start with a missing rule even beneath a locked deny", async () => {
@@ -191,30 +330,40 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 				{ path: missing, mode: "read" },
 			],
 		};
-		expect(await engine.prepare(bad, command("true"), NO_GRANTS)).toMatchObject({
-			is: "refused",
-			reason: { code: "missing_path", path: missing },
+		expect(await engine.checkAccess(bad, command("true"), NO_GRANTS)).toMatchObject({
+			status: "refused",
+			reason: { code: "missing_policy_path", path: missing, causeCode: "ENOENT" },
 		});
 	});
 
 	it("refuses direct command grants beyond a lock, even beneath a granted parent", async () => {
 		const locked = join(project, ".host");
 		const grant = { ...NO_GRANTS, write: [project, locked] };
-		expect(await engine.prepare(policy, command("true"), grant)).toMatchObject({
-			is: "refused",
+		expect(await engine.checkAccess(policy, command("true"), grant)).toMatchObject({
+			status: "refused",
 			reason: { code: "locked", path: locked },
 		});
 		expect(await engine.execute(policy, command("touch started"), grant)).toMatchObject({
-			is: "refused",
+			status: "refused",
 			reason: { code: "locked", path: locked },
 		});
 		expect(existsSync(join(project, "started"))).toBe(false);
 	});
 
-	it.runIf(Boolean(process.env.SANDBOX_PROC))("reports host process visibility for inherited /proc", async () => {
-		const limitations = process.env.SANDBOX_PROC === "inherited" ? ["host_process_visibility"] : [];
-		expect(await engine.prepare(policy, command("true"), NO_GRANTS)).toEqual({ is: "ready", limitations });
-	});
+	it.runIf(Boolean(process.env.SANDBOX_PROC) || process.platform === "darwin")(
+		"reports the limitations of the discovered sandbox once",
+		async () => {
+			const limitations =
+				process.platform === "darwin"
+					? ["host_process_visibility", "best_effort_descendant_cleanup"]
+					: process.env.SANDBOX_PROC === "inherited"
+						? ["host_process_visibility"]
+						: [];
+			expect(engine.limitations).toEqual(limitations);
+			expect(Object.isFrozen(engine.limitations)).toBe(true);
+			expect(await engine.checkAccess(policy, command("true"), NO_GRANTS)).toEqual({ status: "within-policy" });
+		},
+	);
 
 	it.runIf(process.platform === "linux")(
 		"takes no program's word from PATH for which /proc the sandbox gets",
@@ -228,9 +377,7 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 			);
 			process.env.PATH = `${planted}:${path}`;
 			const second = await createEngine();
-			expect(await second.prepare(policy, command("true"), NO_GRANTS)).toEqual(
-				await engine.prepare(policy, command("true"), NO_GRANTS),
-			);
+			expect(second.limitations).toEqual(engine.limitations);
 		},
 	);
 });

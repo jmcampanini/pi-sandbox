@@ -55,7 +55,7 @@ export function reviewWithHuman(
 }
 
 export function human(options: StageOptions & HumanCall = {}): Stage {
-	return stage("human", options, (request, steps, answer) =>
+	return stage("human", options, (request, steps, _context, answer) =>
 		reviewWithHuman(request, steps, answer, options.questionLimits),
 	);
 }

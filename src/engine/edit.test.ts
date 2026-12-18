@@ -52,3 +52,13 @@ it.each([
 ] as const)("rejects invalid edits %j", (edits, message) => {
 	expect(() => applyEdits("start aaaa \u201chello\u201d 😀\n", edits)).toThrow(message);
 });
+
+it("reports the original edit indices when the matching text is in a different order", () => {
+	expect(() =>
+		applyEdits("abcde", [
+			{ oldText: "cd", newText: "CD" },
+			{ oldText: "e", newText: "E" },
+			{ oldText: "bc", newText: "BC" },
+		]),
+	).toThrow(expect.objectContaining({ code: "edit_overlap", editIndex: 0, conflictingIndex: 2 }));
+});

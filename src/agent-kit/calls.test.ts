@@ -4,18 +4,19 @@ import { join } from "node:path";
 import { afterAll, describe, it, expect } from "vitest";
 import { createEngine, NO_GRANTS, type Grant } from "@jmcampanini/pi-sandbox/engine";
 import {
+	checkAccess,
 	execute,
 	type Action,
+	type ExecutionResult,
 	review,
 	sandbox,
 	human,
+	parseReview,
 	resume,
 	type Policy,
 	type ReviewRequest,
 	type Approved,
-	type ReviewOf,
-	prepare,
-} from "@jmcampanini/pi-sandbox/convenience";
+} from "@jmcampanini/pi-sandbox/agent-kit";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "sandbox-actions-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -28,45 +29,63 @@ mkdirSync(cwd);
 const base: Policy = { network: false, unixSockets: false, paths: [{ path: cwd, mode: "write" }] };
 const file = join(root, "other.txt");
 const request: ReviewRequest = {
-	id: "external-1",
 	action: { kind: "write", path: file, content: "from the host" },
 	access: { ...NO_GRANTS, write: [file] },
 };
-function approved(access: Grant): ReviewOf<Approved> {
-	return { request, steps: [], state: { is: "approved", access, by: "example", reason: "test" } };
+function approved(action: Action, { network, unixSockets, read, write }: Grant): Approved {
+	const access = { network, unixSockets, read: [...read], write: [...write] };
+	return { request: { action, access }, steps: [], status: "approved", access, by: "example", reason: "test" };
 }
 async function approve(action: Action) {
-	const result = await review({ id: "routine", action, access: NO_GRANTS }, [sandbox()]);
-	if (result.state.is !== "approved") throw new Error("expected approval");
-	return { ...result, state: result.state };
+	const result = await review({ action, access: NO_GRANTS }, [sandbox()], { policy: base });
+	if (result.status !== "approved") throw new Error("expected approval");
+	return result;
 }
+async function completed(running: Promise<ExecutionResult>) {
+	const result = await running;
+	if (result.status !== "completed") throw new Error(`expected a completed execution, got ${result.status}`);
+	return { exitCode: result.exitCode, stdout: text(result.stdout), stderr: text(result.stderr) };
+}
+const text = (bytes: Uint8Array) => Buffer.from(bytes).toString();
 
 describe.skipIf(!engine)("execution", () => {
-	it("prepares exact file access and translates commands and text writes for a reused engine", async () => {
+	it("checks exact file access and translates commands and text writes for a reused engine", async () => {
 		if (!engine) throw new Error("A real sandbox is required.");
 		const action = { kind: "write" as const, path: join(root, "one"), content: "café" };
-		expect(await prepare(base, action, NO_GRANTS, { engine })).toMatchObject({
-			is: "needs-access",
+		expect(await checkAccess(base, action, NO_GRANTS, { engine })).toEqual({
+			status: "needs-grant",
 			grant: { ...NO_GRANTS, write: [action.path] },
 		});
-		const write = await approve({ ...action, path: join(cwd, "text") });
-		await execute(base, write, { engine });
+		const inside = { ...action, path: join(cwd, "text") };
+		expect(await checkAccess(base, inside, NO_GRANTS, { engine })).toEqual({ status: "within-policy" });
+		expect(await execute(base, await approve(inside), { engine })).toMatchObject({ status: "completed", exitCode: 0 });
 		const run = await approve({ kind: "run", command: "cat text && printf '!'", cwd });
-		expect((await execute(base, run, { engine })).output.toString()).toBe("café!");
+		expect(await completed(execute(base, run, { engine }))).toEqual({ exitCode: 0, stdout: "café!", stderr: "" });
+	});
+
+	it("keeps output and error output apart, live and in the result", async () => {
+		const live = { out: "", err: "" };
+		const run = await approve({ kind: "run", command: "printf out; printf err >&2; exit 3", cwd });
+
+		const result = await completed(
+			execute(base, run, {
+				onOutput: (chunk) => (live.out += chunk.toString()),
+				onErrorOutput: (chunk) => (live.err += chunk.toString()),
+			}),
+		);
+
+		expect(result).toEqual({ exitCode: 3, stdout: "out", stderr: "err" });
+		expect(live).toEqual({ out: "out", err: "err" });
 	});
 
 	it("starts no process for a waiting or denied review restored from JSON", async () => {
 		const marker = join(cwd, "started");
-		const call: ReviewRequest = {
-			id: "marker",
-			action: { kind: "write", path: marker, content: "unexpected" },
-			access: NO_GRANTS,
-		};
-		const pending = await review(call, [human()]);
-		const denied = await review(call, []);
+		const call: ReviewRequest = { action: { kind: "write", path: marker, content: "unexpected" }, access: NO_GRANTS };
+		const pending = await review(call, [human()], { policy: base });
+		const denied = await review(call, [], { policy: base });
 		for (const record of [pending, denied]) {
-			const restored = JSON.parse(JSON.stringify(record)) as ReviewOf<Approved>;
-			await expect(execute(base, restored)).rejects.toThrow("requires approval");
+			const restored = parseReview(JSON.parse(JSON.stringify(record)));
+			await expect(execute(base, restored as Approved)).rejects.toThrow("Only an approved review");
 		}
 		expect(existsSync(marker)).toBe(false);
 	});
@@ -74,33 +93,33 @@ describe.skipIf(!engine)("execution", () => {
 		const missing = join(root, "new.txt");
 		const access = { network: false, unixSockets: false, write: [missing], read: [] };
 		const action = { kind: "run" as const, cwd, command: "echo unexpected > ../sibling.txt" };
-		const decision = { ...approved(access), request: { id: "cmd", action, access } };
-		await expect(execute(base, decision)).rejects.toThrow(missing);
+		expect(await execute(base, approved(action, access))).toMatchObject({
+			status: "refused",
+			reason: { path: missing },
+		});
 		expect(existsSync(join(root, "sibling.txt"))).toBe(false);
 	});
 	it("does not turn a sandbox approval or an unrelated grant into write access", async () => {
-		await expect(execute(base, approved(NO_GRANTS))).rejects.toThrow("needs more access");
-		await expect(
-			execute(base, approved({ network: false, unixSockets: false, write: [join(root, "other")], read: [file] })),
-		).rejects.toThrow("needs more access");
+		const unrelated = { network: false, unixSockets: false, write: [join(root, "other")], read: [file] };
+		for (const access of [NO_GRANTS, unrelated]) {
+			expect(await execute(base, approved(request.action, access))).toMatchObject({
+				status: "refused",
+				reason: { code: "invalid_grant", path: file },
+			});
+		}
 	});
 	it("resumes a write from the saved review and rechecks the live policy", async () => {
 		const stages = [sandbox(), human()];
-		const waiting = await review(request, stages);
-		if (waiting.state.is !== "waiting") throw Error("expected a question");
-		const result = await resume(
-			JSON.parse(JSON.stringify(waiting)) as ReviewOf<import("@jmcampanini/pi-sandbox/convenience").Waiting>,
-			{ choice: "approve" },
-			stages,
-		);
-		const { state } = result;
-		if (state.is !== "approved") throw Error("expected approval");
-		const grant = { ...result, state };
+		const waiting = await review(request, stages, { policy: base });
+		const saved = parseReview(JSON.parse(JSON.stringify(waiting)));
+		if (saved.status !== "waiting") throw Error("expected a question");
+		const grant = await resume(saved, { choice: "approve" }, stages, { policy: base });
+		if (grant.status !== "approved") throw Error("expected approval");
 		expect(JSON.stringify(waiting)).toContain("from the host");
-		expect(await execute(base, grant)).toMatchObject({ requestId: "external-1", exitCode: 0 });
+		expect(await execute(base, grant)).toMatchObject({ status: "completed", exitCode: 0 });
 		expect(readFileSync(file, "utf8")).toBe("from the host");
 		const locked: Policy = { ...base, paths: [{ path: file, mode: "read", locked: true }] };
-		await expect(execute(locked, grant)).rejects.toThrow("locked");
+		expect(await execute(locked, grant)).toMatchObject({ status: "refused", reason: { code: "locked" } });
 	});
 	it("edits the original text in one pass and preserves the BOM and mixed line endings", async () => {
 		const path = join(cwd, "lines");
@@ -113,11 +132,11 @@ describe.skipIf(!engine)("execution", () => {
 				{ oldText: "first\nsecond", newText: "more\ntext" },
 			],
 		});
-		await execute(base, grant);
+		expect(await execute(base, grant)).toMatchObject({ status: "completed", exitCode: 0 });
 		expect(readFileSync(path, "utf8")).toBe("\uFEFFstart\r\nmore\r\ntext\r\nfirst\nnext\nend");
 	});
 
-	it("reports ENOENT for missing action targets", async () => {
+	it("reports missing action targets as failures with their path", async () => {
 		const path = join(cwd, "gone", "absent");
 		const actions: Action[] = [
 			{ kind: "read", path },
@@ -125,26 +144,23 @@ describe.skipIf(!engine)("execution", () => {
 			{ kind: "run", cwd: path, command: "true" },
 		];
 		for (const action of actions) {
-			await expect(execute(base, await approve(action))).rejects.toMatchObject({ code: "ENOENT", path });
+			expect(await execute(base, await approve(action))).toMatchObject({
+				status: "failed",
+				reason: { code: "missing_path", path },
+			});
 		}
 	});
 
-	it("rejects saved exclusive writes without overwriting files or streaming diagnostics", async () => {
+	it("streams a file that was read, and nothing for a read that failed", async () => {
 		const path = join(cwd, "created");
-		const create = await approve({ kind: "write", path, content: "" });
-		const legacy = JSON.parse(JSON.stringify(create)) as ReviewOf<Approved>;
-		Object.assign(legacy.request.action, { exclusive: true });
 		writeFileSync(path, "keep");
 		const chunks: Buffer[] = [];
 		const onOutput = (chunk: Buffer) => chunks.push(chunk);
-		await expect(execute(base, legacy, { onOutput })).rejects.toThrow("Exclusive");
-		await expect(
-			execute(base, await approve({ kind: "read", path: join(cwd, "absent") }), { onOutput }),
-		).rejects.toMatchObject({ code: "ENOENT" });
+		const absent = await approve({ kind: "read", path: join(cwd, "absent") });
+		expect(await execute(base, absent, { onOutput })).toMatchObject({ status: "failed" });
 		expect(chunks).toEqual([]);
-		const read = await approve({ kind: "read", path });
-		const result = await execute(base, read, { onOutput });
-		expect(result.output.length).toBe(0);
+		const result = await completed(execute(base, await approve({ kind: "read", path }), { onOutput }));
+		expect(result.stdout).toBe("keep");
 		expect(Buffer.concat(chunks).toString()).toBe("keep");
 	});
 
@@ -153,19 +169,15 @@ describe.skipIf(!engine)("execution", () => {
 		mkdirSync(denied);
 		const path = join(denied, "missing");
 		const grant = await approve({ kind: "run", cwd, command: "true" });
-		await expect(
-			execute(
-				{
-					network: false,
-					unixSockets: false,
-					paths: [
-						{ path: denied, mode: "deny", locked: true },
-						{ path, mode: "read" },
-					],
-				},
-				grant,
-			),
-		).rejects.toThrow(path);
+		const policy: Policy = {
+			network: false,
+			unixSockets: false,
+			paths: [
+				{ path: denied, mode: "deny", locked: true },
+				{ path, mode: "read" },
+			],
+		};
+		expect(await execute(policy, grant)).toMatchObject({ status: "refused", reason: { path } });
 	});
 
 	it("enforces nested locks despite a grant and an explicit writable child", async () => {
@@ -185,39 +197,23 @@ describe.skipIf(!engine)("execution", () => {
 			],
 		};
 		const access = { network: false, unixSockets: false, write: [cwd, protectedFile], read: [join(hidden, "secret")] };
-		const decision = {
-			...approved(access),
-			request: {
-				id: "test",
-				action: { kind: "run" as const, command: "cat hidden/secret; echo x > notes", cwd },
-				access,
-			},
-		};
-		await expect(execute(policy, decision)).rejects.toMatchObject({ code: "locked" });
-		const result = await execute(policy, {
-			...decision,
-			state: { ...decision.state, access: { ...NO_GRANTS, write: [cwd] } },
+		const action = { kind: "run" as const, command: "cat hidden/secret; echo x > notes", cwd };
+		expect(await execute(policy, approved(action, access))).toMatchObject({
+			status: "refused",
+			reason: { code: "locked" },
 		});
+		const result = await completed(execute(policy, approved(action, { ...NO_GRANTS, write: [cwd] })));
 		expect(result.exitCode).not.toBe(0);
-		expect(result.output.toString()).not.toContain("confidential");
+		expect(result.stdout).not.toContain("confidential");
 		expect(readFileSync(protectedFile, "utf8")).toBe("original");
-		const denied = {
-			...decision,
-			request: {
-				...decision.request,
-				action: { kind: "read" as const, path: join(hidden, "secret") },
-				access: NO_GRANTS,
-			},
-			state: { ...decision.state, access: NO_GRANTS },
-		};
-		await expect(execute(policy, denied)).rejects.toThrow("locked");
+		const read = approved({ kind: "read", path: join(hidden, "secret") }, NO_GRANTS);
+		expect(await execute(policy, read)).toMatchObject({ status: "refused", reason: { code: "locked" } });
 	});
 
 	it.each(["deny", "read", "write"] as const)(
 		"refuses missing %s policy paths even for unrelated commands",
 		async (mode) => {
-			const action = { kind: "run" as const, command: "touch started", cwd };
-			const decision = { ...approved(NO_GRANTS), request: { id: "missing", action, access: NO_GRANTS } };
+			const decision = approved({ kind: "run", command: "touch started", cwd }, NO_GRANTS);
 			for (const path of [join(cwd, "absent"), join(cwd, "absent/child")]) {
 				for (const locked of [false, true]) {
 					if (mode === "write" && locked) continue;
@@ -225,7 +221,7 @@ describe.skipIf(!engine)("execution", () => {
 						...base,
 						paths: [...base.paths, mode === "write" ? { path, mode } : { path, mode, locked }],
 					};
-					await expect(execute(policy, decision)).rejects.toThrow(path);
+					expect(await execute(policy, decision)).toMatchObject({ status: "refused", reason: { path } });
 					expect(existsSync(join(cwd, "started"))).toBe(false);
 					expect(existsSync(path)).toBe(false);
 				}
@@ -251,24 +247,24 @@ describe.skipIf(!engine)("execution", () => {
 				write: kind !== "read" ? [target] : [],
 			};
 			const stages = [human()];
-			const pending = await review({ id: kind, action, access }, stages);
-			if (pending.state.is !== "waiting") throw Error("expected question");
-			expect(pending.state.question.prompt).toContain((kind === "read" ? "read" : "write") + " " + target);
-			const result = await resume({ ...pending, state: pending.state }, { choice: "approve" }, stages);
-			if (result.state.is !== "approved") throw Error("expected approval");
-			const grant = { ...result, state: result.state };
-			await expect(execute(policy, { ...grant, state: { ...grant.state, access: NO_GRANTS } })).rejects.toThrow(
-				"approved",
-			);
+			const pending = await review({ action, access }, stages, { policy });
+			if (pending.status !== "waiting") throw Error("expected question");
+			expect(pending.question.prompt).toContain((kind === "read" ? "read" : "write") + " " + target);
+			const grant = await resume(pending, { choice: "approve" }, stages, { policy });
+			if (grant.status !== "approved") throw Error("expected approval");
+			expect(await execute(policy, approved(action, NO_GRANTS))).toMatchObject({
+				status: "refused",
+				reason: { code: "invalid_grant" },
+			});
 			const locked: Policy = {
 				network: false,
 				unixSockets: false,
 				paths: [{ path: target, mode: "deny", locked: true }],
 			};
-			await expect(execute(locked, grant)).rejects.toThrow("locked");
-			const done = await execute(policy, grant);
+			expect(await execute(locked, grant)).toMatchObject({ status: "refused", reason: { code: "locked" } });
+			const done = await completed(execute(policy, grant));
 			expect(done.exitCode).toBe(0);
-			expect(done.output.toString()).toBe(kind === "read" ? "before" : "");
+			expect(done.stdout).toBe(kind === "read" ? "before" : "");
 			expect(readFileSync(target, "utf8")).toBe(kind === "read" ? "before" : "after");
 		},
 	);

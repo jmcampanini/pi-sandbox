@@ -1,1 +1,1 @@
-export * from "./convenience/index.ts";
+export * from "./agent-kit/index.ts";

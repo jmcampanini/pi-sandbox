@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import type { Launch } from "./backend.ts";
+import { OperationError } from "./operations.ts";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /**
@@ -17,9 +18,9 @@ export interface RunOptions {
 	cwd: string;
 	/** The program's whole environment. Left out, it inherits this process's. */
 	env?: NodeJS.ProcessEnv | undefined;
-	/** Seconds after which the program and everything it started are killed. */
-	timeout?: number | undefined;
-	/** Kills the program and everything it started when it aborts. */
+	/** Seconds after which the program and its process group are killed. */
+	timeoutSeconds?: number | undefined;
+	/** Kills the program and its process group when it aborts. */
 	signal?: AbortSignal | undefined;
 	/** Takes each piece of the program's output and error streams as it comes. */
 	onOutput: (data: Buffer) => void;
@@ -43,12 +44,18 @@ export class RunStopped extends Error {
  * The program's exit kills the rest of the group too, and what the program had already written is still handed over.
  */
 export async function run(launch: Launch, options: RunOptions): Promise<{ exitCode: number }> {
-	const { cwd, onOutput, signal, timeout, env } = options;
-	if (timeout !== undefined && !(Number.isFinite(timeout) && timeout > 0)) {
-		throw new Error("Invalid timeout: must be a finite number of seconds");
+	const { cwd, onOutput, signal, timeoutSeconds, env } = options;
+	if (timeoutSeconds !== undefined && !(Number.isFinite(timeoutSeconds) && timeoutSeconds > 0)) {
+		throw new OperationError({
+			code: "invalid_operation",
+			message: "timeoutSeconds must be a positive finite number.",
+		});
 	}
-	if (timeout !== undefined && timeout * 1000 > MAX_TIMEOUT_MS) {
-		throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_MS / 1000} seconds`);
+	if (timeoutSeconds !== undefined && timeoutSeconds * 1000 > MAX_TIMEOUT_MS) {
+		throw new OperationError({
+			code: "invalid_operation",
+			message: `timeoutSeconds cannot exceed ${MAX_TIMEOUT_MS / 1000}.`,
+		});
 	}
 	if (signal?.aborted) throw new RunStopped("cancelled");
 
@@ -84,7 +91,7 @@ export async function run(launch: Launch, options: RunOptions): Promise<{ exitCo
 			kill();
 		};
 		const cancel = stop("cancelled");
-		const deadline = timeout === undefined ? undefined : setTimeout(stop("timeout"), timeout * 1000);
+		const deadline = timeoutSeconds === undefined ? undefined : setTimeout(stop("timeout"), timeoutSeconds * 1000);
 		const forget = (): void => {
 			clearTimeout(deadline);
 			if (pid !== undefined && running.delete(pid) && running.size === 0) process.removeListener("exit", killRunning);
@@ -100,7 +107,7 @@ export async function run(launch: Launch, options: RunOptions): Promise<{ exitCo
 
 			if (outputFailure) reject(outputFailure.error);
 			else if (error) reject(error);
-			else if (stopped !== undefined) reject(new RunStopped(stopped, timeout));
+			else if (stopped !== undefined) reject(new RunStopped(stopped, timeoutSeconds));
 			else resolve(exit ?? { exitCode: 1 });
 		};
 		const forward =

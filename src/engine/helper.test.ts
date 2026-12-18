@@ -36,7 +36,7 @@ async function mutate(operation: "write" | "edit", path: string, content: string
 	helper.stderr.on("data", (part: Buffer) => said.push(part));
 	helper.stdin.end(content);
 	const [code] = (await once(helper, "close")) as [number];
-	if (code !== 0) throw failure(Buffer.concat(said).toString("utf8"));
+	if (code !== 0) throw failure(Buffer.concat(said).toString("utf8"), path);
 }
 
 it("leaves a file as it was when the write is stopped before all of the new content has come", async () => {
@@ -55,7 +55,10 @@ it("leaves a file as it was when the write is stopped before all of the new cont
 
 it("fails without creating missing parent directories", async () => {
 	const root = scratch();
-	await expect(mutate("write", join(root, "a/b/notes.txt"), "new\n")).rejects.toMatchObject({ code: "ENOENT" });
+	await expect(mutate("write", join(root, "a/b/notes.txt"), "new\n")).rejects.toMatchObject({
+		code: "missing_path",
+		causeCode: "ENOENT",
+	});
 	expect(existsSync(join(root, "a"))).toBe(false);
 });
 
@@ -66,7 +69,11 @@ it("reports an ambiguous edit and leaves the file intact", async () => {
 		{ oldText: "start", newText: "changed" },
 		{ oldText: "aaa", newText: "b" },
 	];
-	await expect(mutate("edit", file, JSON.stringify(edits))).rejects.toMatchObject({ code: "edit_ambiguous" });
+	await expect(mutate("edit", file, JSON.stringify(edits))).rejects.toMatchObject({
+		code: "edit_ambiguous",
+		editIndex: 1,
+		occurrences: 2,
+	});
 	expect(readFileSync(file, "utf8")).toBe("start aaaa");
 });
 
@@ -89,7 +96,10 @@ it.each(["config", "missing"])(
 		renameSync(join(root, ".git"), join(root, ".git-before"));
 		symlinkSync("elsewhere", join(root, ".git"));
 
-		await expect(mutate("write", join(root, ".git", name), "new\n")).rejects.toMatchObject({ code: "ELOOP" });
+		await expect(mutate("write", join(root, ".git", name), "new\n")).rejects.toMatchObject({
+			code: "filesystem",
+			causeCode: "ELOOP",
+		});
 		expect(readFileSync(join(root, "elsewhere/config"), "utf8")).toBe("theirs\n");
 	},
 );

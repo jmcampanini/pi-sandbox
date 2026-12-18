@@ -1,24 +1,26 @@
-import { NO_GRANTS } from "../../engine/index.ts";
+import { NO_GRANTS, type Policy } from "../../engine/index.ts";
 import { sandbox } from "./sandbox.ts";
 import { describe, expect, it } from "vitest";
 import {
 	type Answer,
 	type Ask,
+	type Json,
 	type Outcome,
+	type ReviewContext,
 	type ReviewRequest,
 	resume,
 	review,
-	type ReviewOf,
 	type Stage,
 	type Step,
 	type Waiting,
 } from "./review.ts";
 
 const REQUEST: ReviewRequest = {
-	id: "call-1",
 	action: { kind: "run", command: "git push", cwd: "/repo" },
 	access: NO_GRANTS,
 };
+const POLICY: Policy = { network: false, unixSockets: false, paths: [] };
+const CONTEXT: ReviewContext = { policy: POLICY };
 type Reply = Outcome | Ask;
 
 function stage(
@@ -32,7 +34,7 @@ function stage(
 		id,
 		onError: "deny",
 		advisory: false,
-		review: (_request, steps, answer) => {
+		review: (_request, steps, _context, answer) => {
 			saw.push([...steps]);
 			answers.push(answer);
 			return typeof reply === "function" ? reply(answer) : reply;
@@ -67,27 +69,32 @@ it("rejects ambiguous stage IDs before asking or delivering a saved answer", asy
 	const first = asker("reviewer");
 	const other = asker("reviewer");
 	const pending = await waitingAt([first]);
-	await expect(review(REQUEST, [first, other])).rejects.toThrow("unique ID");
-	await expect(resume(pending, { choice: "yes" }, [other, first])).rejects.toThrow("unique ID");
+	await expect(review(REQUEST, [first, other], CONTEXT)).rejects.toThrow("unique ID");
+	await expect(resume(pending, { choice: "yes" }, [other, first], CONTEXT)).rejects.toThrow("unique ID");
 	expect(first.saw).toHaveLength(1);
 	expect(other.saw).toHaveLength(0);
 });
 
-async function waitingAt(stages: readonly Stage[]): Promise<ReviewOf<Waiting>> {
-	const { state, ...rest } = await review(REQUEST, stages);
-	if (state.is !== "waiting") throw new Error(`The review is ${state.is}, and the test needs it waiting.`);
-	return { ...rest, state };
+async function waitingAt(stages: readonly Stage[]): Promise<Waiting> {
+	const reviewed = await review(REQUEST, stages, CONTEXT);
+	if (reviewed.status !== "waiting")
+		throw new Error(`The review is ${reviewed.status}, and the test needs it waiting.`);
+	return reviewed;
 }
 
 describe("review", () => {
 	it("hands each stage what earlier stages did, in order", async () => {
 		const human = stage("human", { outcome: "deny", reason: "too risky" });
 
-		const reviewed = await review(REQUEST, [
-			stage("classifier", { outcome: "pass", data: { risk: "critical" } }),
-			stage("quiet", { outcome: "pass" }),
-			human,
-		]);
+		const reviewed = await review(
+			REQUEST,
+			[
+				stage("classifier", { outcome: "pass", data: { risk: "critical" } }),
+				stage("quiet", { outcome: "pass" }),
+				human,
+			],
+			CONTEXT,
+		);
 
 		const earlier = [
 			{ stage: "classifier", outcome: { outcome: "pass", data: { risk: "critical" } } },
@@ -97,7 +104,9 @@ describe("review", () => {
 		expect(reviewed).toEqual({
 			request: REQUEST,
 			steps: [...earlier, { stage: "human", outcome: { outcome: "deny", reason: "too risky" } }],
-			state: { is: "denied", by: "human", reason: "too risky" },
+			status: "denied",
+			by: "human",
+			reason: "too risky",
 		});
 	});
 
@@ -105,71 +114,136 @@ describe("review", () => {
 		const verdict = { risk_level: "low" };
 		const approval = { outcome: "approve", access: NO_GRANTS, reason: "fine", data: verdict } as const;
 
-		expect(await review(REQUEST, [stage("model", approval)])).toEqual({
+		expect(await review(REQUEST, [stage("model", approval)], CONTEXT)).toEqual({
 			request: REQUEST,
 			steps: [{ stage: "model", outcome: approval }],
-			state: { is: "approved", by: "model", access: NO_GRANTS, reason: "fine" },
+			status: "approved",
+			by: "model",
+			access: NO_GRANTS,
+			reason: "fine",
 		});
 	});
 
+	it("gives every stage the context of the call", async () => {
+		const seen: unknown[] = [];
+		const watcher: Stage<ReviewContext & { session: string }> = {
+			id: "watcher",
+			onError: "deny",
+			advisory: false,
+			review: (_request, _steps, context) => {
+				seen.push(context);
+				return { outcome: "pass" };
+			},
+		};
+		const context = { policy: POLICY, session: "one" };
+
+		const reviewed = await review(REQUEST, [watcher, sandbox()], context);
+
+		expect(seen).toEqual([context]);
+		expect(reviewed.status).toBe("approved");
+		expect(JSON.stringify(reviewed)).not.toContain("session");
+	});
+
+	it("keeps its own copy of the access a request and an approval name", async () => {
+		const access = { network: false, unixSockets: false, read: ["/data"], write: [] as string[] };
+		const granted = { network: true, unixSockets: false, read: ["/data"], write: [] as string[] };
+
+		const reviewed = await review(
+			{ ...REQUEST, access },
+			[stage("human", { outcome: "approve", access: granted, reason: "ok" })],
+			CONTEXT,
+		);
+		access.read.push("/later");
+		granted.write.push("/later");
+
+		expect(reviewed).toMatchObject({
+			request: { access: { read: ["/data"], write: [] } },
+			steps: [{ outcome: { access: { network: true, read: ["/data"], write: [] } } }],
+			access: { network: true, read: ["/data"], write: [] },
+		});
+	});
+
+	it("is a JSON value in every status", async () => {
+		const reviews = await Promise.all([
+			review(REQUEST, [sandbox()], CONTEXT),
+			review(REQUEST, [], CONTEXT),
+			review(REQUEST, [asker("human")], CONTEXT),
+		]);
+		const stored: Json = reviews;
+
+		expect(reviews.map((reviewed) => reviewed.status)).toEqual(["approved", "denied", "waiting"]);
+		expect(JSON.parse(JSON.stringify(stored))).toEqual(reviews);
+	});
+
 	it("denies when no stage decides", async () => {
-		expect(await review(REQUEST, [stage("rules", { outcome: "pass" })])).toMatchObject({
-			state: { is: "denied", by: "pipeline", reason: "No stage decided." },
+		expect(await review(REQUEST, [stage("rules", { outcome: "pass" })], CONTEXT)).toMatchObject({
+			status: "denied",
+			by: "pipeline",
+			reason: "No reviewer approved the request.",
 		});
 	});
 
 	it("records an advisory stage's verdict and keeps going", async () => {
 		const opinion = { outcome: "deny", reason: "looks risky" } as const;
 
-		const reviewed = await review(REQUEST, [
-			stage("model", opinion, { advisory: true }),
-			stage("human", { outcome: "approve", access: NO_GRANTS, reason: "approved by user" }),
-		]);
+		const reviewed = await review(
+			REQUEST,
+			[
+				stage("model", opinion, { advisory: true }),
+				stage("human", { outcome: "approve", access: NO_GRANTS, reason: "approved by user" }),
+			],
+			CONTEXT,
+		);
 
 		expect(reviewed.steps[0]).toEqual({ stage: "model", outcome: opinion, advisory: true });
-		expect(reviewed.state).toMatchObject({ is: "approved", by: "human" });
+		expect(reviewed).toMatchObject({ status: "approved", by: "human" });
 	});
 
 	it("denies when a stage fails, and never reaches the stages after it", async () => {
 		const human = stage("human", { outcome: "approve", access: NO_GRANTS, reason: "ok" });
 
-		expect(await review(REQUEST, [stage("model", fails), human])).toEqual({
+		expect(await review(REQUEST, [stage("model", fails), human], CONTEXT)).toEqual({
 			request: REQUEST,
 			steps: [{ stage: "model", outcome: { outcome: "deny", reason: "model timed out" }, failed: true }],
-			state: { is: "denied", by: "model", reason: "The stage failed: model timed out", failed: true },
+			status: "denied",
+			by: "model",
+			reason: "The stage failed: model timed out",
+			failed: true,
 		});
 		expect(human.saw).toEqual([]);
 	});
 
 	it("names the stages that failed when nobody decided after them", async () => {
 		expect(
-			await review(REQUEST, [stage("model", fails, { onError: "pass" }), stage("human", { outcome: "pass" })]),
+			await review(REQUEST, [stage("model", fails, { onError: "pass" }), stage("human", { outcome: "pass" })], CONTEXT),
 		).toMatchObject({
 			steps: [
 				{ stage: "model", outcome: { outcome: "pass", reason: "model timed out" }, failed: true },
 				{ stage: "human", outcome: { outcome: "pass" } },
 			],
-			state: {
-				is: "denied",
-				by: "pipeline",
-				reason: "No stage decided. The model stage failed: model timed out.",
-				failed: true,
-			},
+			status: "denied",
+			by: "pipeline",
+			reason: "No reviewer approved the request. The model stage failed: model timed out.",
+			failed: true,
 		});
 	});
 
 	it("records the failure of an advisory stage and keeps going", async () => {
-		const reviewed = await review(REQUEST, [
-			stage("model", fails, { advisory: true }),
-			stage("human", { outcome: "approve", access: NO_GRANTS, reason: "ok" }),
-		]);
+		const reviewed = await review(
+			REQUEST,
+			[
+				stage("model", fails, { advisory: true }),
+				stage("human", { outcome: "approve", access: NO_GRANTS, reason: "ok" }),
+			],
+			CONTEXT,
+		);
 
 		expect(reviewed.steps[0]).toEqual({
 			stage: "model",
 			outcome: { outcome: "pass", reason: "model timed out" },
 			failed: true,
 		});
-		expect(reviewed.state).toMatchObject({ is: "approved", by: "human" });
+		expect(reviewed).toMatchObject({ status: "approved", by: "human" });
 	});
 });
 
@@ -178,12 +252,14 @@ describe("a review that stops at a question", () => {
 		const before = stage("rules", { outcome: "pass", data: "no rule matched" });
 		const after = stage("model", { outcome: "deny", reason: "never reached" });
 
-		const reviewed = await review(REQUEST, [before, asker("human"), after]);
+		const reviewed = await review(REQUEST, [before, asker("human"), after], CONTEXT);
 
 		expect(reviewed).toEqual({
 			request: REQUEST,
 			steps: [{ stage: "rules", outcome: { outcome: "pass", data: "no rule matched" } }],
-			state: { is: "waiting", stage: "human", question: QUESTION },
+			status: "waiting",
+			stage: "human",
+			question: QUESTION,
 		});
 		expect(after.saw).toEqual([]);
 	});
@@ -194,22 +270,42 @@ describe("a review that stops at a question", () => {
 		const after = stage("model", { outcome: "deny", reason: "never reached" });
 		const stages = [before, human, after];
 
-		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages);
+		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages, CONTEXT);
 
-		expect(reviewed.state).toEqual({ is: "approved", by: "human", access: NO_GRANTS, reason: "the user said yes" });
+		expect(reviewed).toMatchObject({ status: "approved", by: "human", access: NO_GRANTS, reason: "the user said yes" });
 		expect(reviewed.steps.map((step) => step.stage)).toEqual(["rules", "human"]);
 		expect(human.answers).toEqual([undefined, { choice: "yes" }]);
 		expect(before.saw).toHaveLength(1);
 		expect(after.saw).toEqual([]);
 	});
 
+	it("resumes under the context of the resuming call, not the one the review started under", async () => {
+		const policies: Policy[] = [];
+		const human: Stage = {
+			id: "human",
+			onError: "deny",
+			advisory: false,
+			review: (_request, _steps, { policy }, answer) => {
+				policies.push(policy);
+				return answer === undefined ? { outcome: "ask", question: QUESTION } : { outcome: "pass" };
+			},
+		};
+		const later: Policy = { ...POLICY, network: true };
+
+		const waiting = await review(REQUEST, [human], CONTEXT);
+		if (waiting.status !== "waiting") throw new Error(waiting.status);
+		await resume(waiting, { choice: "yes" }, [human], { policy: later });
+
+		expect(policies).toEqual([POLICY, later]);
+	});
+
 	it("lets the stages after decide when the stage that asked passes on its answer", async () => {
 		const after = stage("model", { outcome: "approve", access: NO_GRANTS, reason: "low risk" });
 		const stages = [asker("human"), after];
 
-		const reviewed = await resume(await waitingAt(stages), { unanswered: "nobody" }, stages);
+		const reviewed = await resume(await waitingAt(stages), { unanswered: "nobody" }, stages, CONTEXT);
 
-		expect(reviewed.state).toMatchObject({ is: "approved", by: "model" });
+		expect(reviewed).toMatchObject({ status: "approved", by: "model" });
 		expect(after.saw).toEqual([[{ stage: "human", outcome: { outcome: "pass", reason: "Nobody could be asked." } }]]);
 	});
 
@@ -217,7 +313,7 @@ describe("a review that stops at a question", () => {
 		const stages = [stage("rules", { outcome: "pass", data: { matched: [] } }), asker("human")];
 		const stored = JSON.stringify(await waitingAt(stages));
 
-		const reviewed = await resume(JSON.parse(stored) as ReviewOf<Waiting>, { choice: "no", text: "not now" }, stages);
+		const reviewed = await resume(JSON.parse(stored) as Waiting, { choice: "no", text: "not now" }, stages, CONTEXT);
 
 		expect(reviewed).toEqual({
 			request: REQUEST,
@@ -225,7 +321,9 @@ describe("a review that stops at a question", () => {
 				{ stage: "rules", outcome: { outcome: "pass", data: { matched: [] } } },
 				{ stage: "human", outcome: { outcome: "deny", reason: "not now" } },
 			],
-			state: { is: "denied", by: "human", reason: "not now" },
+			status: "denied",
+			by: "human",
+			reason: "not now",
 		});
 	});
 
@@ -233,16 +331,16 @@ describe("a review that stops at a question", () => {
 		const after = stage("model", { outcome: "deny", reason: "too risky" });
 		const stages = [asker("human", { advisory: true }), after];
 
-		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages);
+		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages, CONTEXT);
 
 		expect(reviewed.steps[0]).toMatchObject({ stage: "human", outcome: { outcome: "approve" }, advisory: true });
-		expect(reviewed.state).toMatchObject({ is: "denied", by: "model" });
+		expect(reviewed).toMatchObject({ status: "denied", by: "model" });
 	});
 
 	it("rejects a missing waiting stage without replaying any stage", async () => {
 		const waiting = await waitingAt([stage("rules", { outcome: "pass" }), asker("human")]);
 		const rules = stage("rules", { outcome: "pass" });
-		await expect(resume(waiting, { choice: "yes" }, [rules])).rejects.toThrow(
+		await expect(resume(waiting, { choice: "yes" }, [rules], CONTEXT)).rejects.toThrow(
 			"Cannot resume review because stage human is missing.",
 		);
 		expect(rules.saw).toEqual([]);
@@ -259,27 +357,19 @@ it.each([
 ] as const)("rejects a mismatched %s escalation before asking a reviewer", async (kind, access) => {
 	const human = asker("human");
 	const request: ReviewRequest = {
-		id: "file",
 		action:
 			kind === "edit"
 				? { kind, path: "/file", edits: [{ oldText: "a", newText: "b" }] }
 				: { kind, path: "/file", content: "+" },
 		access,
 	};
-	await expect(review(request, [human])).rejects.toThrow("access");
+	await expect(review(request, [human], CONTEXT)).rejects.toThrow("access");
 	expect(human.saw).toEqual([]);
 });
 
 it("requires review for Unix sockets alone even after a JSON round trip", async () => {
 	const plain = JSON.parse(JSON.stringify(REQUEST)) as ReviewRequest;
-	expect((await review(plain, [sandbox()])).state.is).toBe("approved");
+	expect((await review(plain, [sandbox()], CONTEXT)).status).toBe("approved");
 	const sockets = { ...plain, access: { ...NO_GRANTS, unixSockets: true } };
-	expect((await review(sockets, [sandbox()])).state.is).toBe("denied");
-});
-
-it("rejects an old exclusive write before asking for an overwrite", async () => {
-	const action = { kind: "write" as const, path: "/file", content: "text", exclusive: true };
-	const human = asker("human");
-	await expect(review({ ...REQUEST, action }, [human])).rejects.toThrow("Exclusive");
-	expect(human.saw).toEqual([]);
+	expect((await review(sockets, [sandbox()], CONTEXT)).status).toBe("denied");
 });

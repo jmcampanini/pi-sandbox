@@ -1,4 +1,4 @@
-import { type Edit, type Grant, matchesFileGrant } from "../../engine/index.ts";
+import { type Edit, type Grant, matchesFileGrant, type Policy } from "../../engine/index.ts";
 
 export type { Edit };
 
@@ -8,7 +8,12 @@ export type Action =
 	| { kind: "write"; path: string; content: string }
 	| { kind: "edit"; path: string; edits: Edit[] };
 
-export type ReviewRequest = { id: string; action: Action; access: Grant; reason?: string };
+/** A grant as a review record holds it: plain JSON, in arrays the record owns. */
+export type StoredGrant = { network: boolean; unixSockets: boolean; read: string[]; write: string[] };
+
+type RequestFor<Access> = { action: Action; access: Access; reason?: string };
+
+export type ReviewRequest = RequestFor<Grant>;
 
 export function actionName({ action }: ReviewRequest): "command" | "read" | "change" {
 	return action.kind === "run" ? "command" : action.kind === "read" ? "read" : "change";
@@ -32,11 +37,13 @@ export type Question = {
 /** `"dismissed"` is a person closing the question, and `"nobody"` is no person to ask or none who answered in time. */
 export type Answer = { choice?: string; text?: string } | { unanswered: "dismissed" | "nobody" };
 
-/** Any outcome may leave `data` for later stages and for the stored review. */
-export type Outcome =
-	| { outcome: "approve"; access: Grant; reason: string; data?: Json }
+type OutcomeWith<Access> =
+	| { outcome: "approve"; access: Access; reason: string; data?: Json }
 	| { outcome: "deny"; reason: string; data?: Json }
 	| { outcome: "pass"; reason?: string; data?: Json };
+
+/** Any outcome may leave `data` for later stages and for the stored review. */
+export type Outcome = OutcomeWith<Grant>;
 
 /** Stops the review until the question has an answer. The stage is then asked again, with the answer. */
 export type Ask = {
@@ -47,62 +54,58 @@ export type Ask = {
 /** What one stage did. */
 export type Step = {
 	stage: string;
-	outcome: Outcome;
+	outcome: OutcomeWith<StoredGrant>;
 	/** The stage threw. Its outcome is what `onError` made of that, with what it threw as the reason. */
 	failed?: true;
 	/** The stage only advises, so its approve or deny decided nothing. */
 	advisory?: true;
 };
 
-export type Approved = {
-	is: "approved";
-	by: string;
-	access: Grant;
-	reason: string;
-};
+/** What every review has, however far it has come: its request and every stage that finished, in order. */
+type ReviewBase = { request: RequestFor<StoredGrant>; steps: Step[] };
 
-export type Denied = {
-	is: "denied";
+export type Approved = ReviewBase & { status: "approved"; by: string; access: StoredGrant; reason: string };
+
+export type Denied = ReviewBase & {
+	status: "denied";
 	by: string;
 	reason: string;
 	/** Nobody's judgment made this denial: a stage failed, alone or on the way to no decision. */
 	failed?: true;
 };
 
-export type Waiting = {
-	is: "waiting";
-	stage: string;
-	question: Question;
-};
+export type Waiting = ReviewBase & { status: "waiting"; stage: string; question: Question };
 
-/** A review as far as it has come: its request, every stage that finished, in order, and where it stands. */
-export type ReviewOf<State> = {
-	request: ReviewRequest;
-	steps: Step[];
-	state: State;
-};
+/** A review as far as it has come. It is plain JSON, and holds nothing of the context it ran in. */
+export type Review = Approved | Denied | Waiting;
 
-export type Review = ReviewOf<Approved> | ReviewOf<Denied> | ReviewOf<Waiting>;
+/** What a host gives every stage for one call. The policy is the one in force now, never a stored one. */
+export type ReviewContext = { policy: Policy };
 
 /** `answer` is there only when this stage asked and the review is resuming with what was answered. */
-export type Reviewer = (
+export type Reviewer<Context = ReviewContext> = (
 	request: ReviewRequest,
 	steps: readonly Step[],
+	context: Context,
 	answer?: Answer,
 ) => Outcome | Ask | Promise<Outcome | Ask>;
 
-export type Stage = {
+export type Stage<Context = ReviewContext> = {
 	id: string;
 	/** What a thrown error counts as. A stage that only advises never denies, so its error is a pass either way. */
 	onError: "deny" | "pass";
 	/** A stage that only informs later stages: its approve or deny is recorded and the review goes on. */
 	advisory: boolean;
-	review: Reviewer;
+	review: Reviewer<Context>;
 };
 
 export type StageOptions = Partial<Pick<Stage, "id" | "onError" | "advisory">>;
 
-export function stage(name: string, options: StageOptions, review: Reviewer): Stage {
+export function stage<Context = ReviewContext>(
+	name: string,
+	options: StageOptions,
+	review: Reviewer<Context>,
+): Stage<Context> {
 	return { id: options.id ?? name, onError: options.onError ?? "deny", advisory: options.advisory ?? false, review };
 }
 
@@ -110,32 +113,47 @@ export function stage(name: string, options: StageOptions, review: Reviewer): St
 export const PIPELINE = "pipeline";
 
 /** Runs the stages in order until one decides or asks. A review no stage decides is denied. */
-export function review(request: ReviewRequest, stages: readonly Stage[]): Promise<Review> {
-	return runFrom(request, [], stages, 0, undefined);
+export function review<Context extends ReviewContext>(
+	request: ReviewRequest,
+	stages: readonly Stage<Context>[],
+	context: Context,
+): Promise<Review> {
+	const { action, access, reason } = request;
+	const recorded = { action, access: stored(access), ...(reason === undefined ? {} : { reason }) };
+	return runFrom(recorded, [], stages, context, 0, undefined);
 }
 
 /**
  * Goes on with a review that stopped at a question: the stage that asked gets the answer, and the stages after it
- * follow. If the asking stage is missing, the caller must decide whether to start a fresh review.
+ * follow. The stages that finished are not asked again, and every stage that runs gets this call's context.
+ * If the asking stage is missing, the caller must decide whether to start a fresh review.
  */
-export async function resume(waiting: ReviewOf<Waiting>, answer: Answer, stages: readonly Stage[]): Promise<Review> {
-	const asked = stages.findIndex((stage) => stage.id === waiting.state.stage);
-	if (asked === -1) throw new Error(`Cannot resume review because stage ${waiting.state.stage} is missing.`);
-	return runFrom(waiting.request, waiting.steps, stages, asked, answer);
+export async function resume<Context extends ReviewContext>(
+	waiting: Waiting,
+	answer: Answer,
+	stages: readonly Stage<Context>[],
+	context: Context,
+): Promise<Review> {
+	const asked = stages.findIndex((stage) => stage.id === waiting.stage);
+	if (asked === -1) throw new Error(`Cannot resume review because stage ${waiting.stage} is missing.`);
+	return runFrom(waiting.request, waiting.steps, stages, context, asked, answer);
 }
 
-async function runFrom(
-	request: ReviewRequest,
+function stored({ network, unixSockets, read, write }: Grant): StoredGrant {
+	return { network, unixSockets, read: [...read], write: [...write] };
+}
+
+async function runFrom<Context>(
+	request: ReviewBase["request"],
 	done: readonly Step[],
-	stages: readonly Stage[],
+	stages: readonly Stage<Context>[],
+	context: Context,
 	first: number,
 	answer: Answer | undefined,
 ): Promise<Review> {
 	if (new Set(stages.map((stage) => stage.id)).size !== stages.length)
 		throw new Error("Each stage needs a unique ID so questions can be resumed.");
 	const { action, access } = request;
-	if (action.kind === "write" && "exclusive" in action && action.exclusive)
-		throw new Error("Exclusive creation is no longer supported. Submit a new review.");
 	if (action.kind !== "run" && !matchesFileGrant(access, action.kind, action.path))
 		throw new Error(
 			`A ${action.kind} can request only ${action.kind === "read" ? "read" : "write"} access to ${action.path}.`,
@@ -144,11 +162,13 @@ async function runFrom(
 
 	for (const [index, stage] of stages.entries()) {
 		if (index < first) continue;
-		const { outcome, failed } = await outcomeOf(stage, request, steps, index === first ? answer : undefined);
-		if (outcome.outcome === "ask") {
-			return { request, steps, state: { is: "waiting", stage: stage.id, question: outcome.question } };
+		const given = index === first ? answer : undefined;
+		const { outcome: reply, failed } = await outcomeOf(stage, request, steps, context, given);
+		if (reply.outcome === "ask") {
+			return { request, steps, status: "waiting", stage: stage.id, question: reply.question };
 		}
 
+		const outcome = reply.outcome === "approve" ? { ...reply, access: stored(reply.access) } : reply;
 		const advisory = stage.advisory && outcome.outcome !== "pass";
 		steps.push({
 			stage: stage.id,
@@ -159,11 +179,11 @@ async function runFrom(
 		if (advisory) continue;
 		if (outcome.outcome === "approve") {
 			const { access, reason } = outcome;
-			return { request, steps, state: { is: "approved", by: stage.id, access, reason } };
+			return { request, steps, status: "approved", by: stage.id, access, reason };
 		}
 		if (outcome.outcome === "deny") {
 			const reason = failed ? `The stage failed: ${outcome.reason}` : outcome.reason;
-			return { request, steps, state: { is: "denied", by: stage.id, reason, ...(failed ? { failed: true } : {}) } };
+			return { request, steps, status: "denied", by: stage.id, reason, ...(failed ? { failed: true } : {}) };
 		}
 	}
 
@@ -171,27 +191,26 @@ async function runFrom(
 	return {
 		request,
 		steps,
-		state: {
-			is: "denied",
-			by: PIPELINE,
-			reason: [
-				"No stage decided.",
-				...failures.map((step) => `The ${step.stage} stage failed: ${sentence(step.outcome.reason ?? "")}`),
-			].join(" "),
-			...(failures.length === 0 ? {} : { failed: true }),
-		},
+		status: "denied",
+		by: PIPELINE,
+		reason: [
+			"No reviewer approved the request.",
+			...failures.map((step) => `The ${step.stage} stage failed: ${sentence(step.outcome.reason ?? "")}`),
+		].join(" "),
+		...(failures.length === 0 ? {} : { failed: true }),
 	};
 }
 
 /** A stage's outcome. When the stage threw, the outcome stands in for the failure and carries what was thrown. */
-async function outcomeOf(
-	stage: Stage,
+async function outcomeOf<Context>(
+	stage: Stage<Context>,
 	request: ReviewRequest,
 	steps: readonly Step[],
+	context: Context,
 	answer: Answer | undefined,
 ): Promise<{ outcome: Outcome | Ask; failed: boolean }> {
 	try {
-		return { outcome: await stage.review(request, steps, answer), failed: false };
+		return { outcome: await stage.review(request, steps, context, answer), failed: false };
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
 		const denies = stage.onError === "deny" && !stage.advisory;

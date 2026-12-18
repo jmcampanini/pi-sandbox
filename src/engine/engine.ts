@@ -6,11 +6,12 @@ import {
 	type Edit,
 	type ExecutionOptions,
 	type ExecutionResult,
-	type Failure,
+	type AccessCheck,
 	type Limitation,
 	type Operation,
-	type Preparation,
-	Refusal,
+	type Problem,
+	OperationError,
+	RefusalError,
 } from "./operations.ts";
 import {
 	applyGrant,
@@ -25,53 +26,60 @@ import {
 	type Policy,
 	validateGrant,
 } from "./policy.ts";
+import { captureOutput } from "./output.ts";
 import { run, RunStopped } from "./run.ts";
 
 export interface Engine {
-	prepare(policy: Policy, operation: Operation, requested: Grant): Promise<Preparation>;
+	/** Properties of this host's sandbox that the caller must account for. */
+	readonly limitations: readonly Limitation[];
+	/** Check a proposed operation and its requested extras without executing it or granting access. */
+	checkAccess(policy: Policy, operation: Operation, requested: Grant): Promise<AccessCheck>;
+	/** Recheck the current policy, then apply the caller-authorized grant for this invocation. */
 	execute(policy: Policy, operation: Operation, grant: Grant, options?: ExecutionOptions): Promise<ExecutionResult>;
 }
 
-function diagnostic(error: unknown, code: Failure["code"], path?: string): Failure {
-	if (error instanceof Refusal) return error.reason;
-	if (error instanceof RunStopped) return { code: error.why, message: error.message };
+function diagnostic(error: unknown) {
 	const message = error instanceof Error ? error.message : String(error);
-	const reason: Failure = { code, message };
-	if (path !== undefined) reason.path = path;
-	if (error instanceof Error && "code" in error && typeof error.code === "string") {
-		reason.causeCode = error.code;
-		switch (error.code) {
-			case "ENOENT":
-				reason.code = "missing_path";
-				break;
-			case "edit_ambiguous":
-			case "edit_not_found":
-			case "invalid_edit":
-				reason.code = error.code;
-				break;
-		}
-	}
-	return reason;
+	return error instanceof Error && "code" in error && typeof error.code === "string"
+		? { message, causeCode: error.code }
+		: { message };
 }
 
-function checkPath(path: string, directory = false): void {
-	checkAbsolute(path);
+function problem(error: unknown): Problem {
+	if (error instanceof OperationError) return { status: "failed", reason: error.reason };
+	if (error instanceof RefusalError) return { status: "refused", reason: error.reason };
+	return { status: "refused", reason: { code: "unsupported_policy", ...diagnostic(error) } };
+}
+
+function checkPath(path: string, role: "policy" | "grant" | "file" | "directory" | "write"): string {
 	try {
-		if (realpathSync.native(path) !== path) {
-			throw new Refusal({ code: "redirected_path", path, message: `Path ${path} must have links resolved.` });
+		if (role === "write" && !lstatSync(path, { throwIfNoEntry: false })) {
+			return checkPath(dirname(path), "directory");
 		}
-		if (directory && !statSync(path).isDirectory())
-			throw new Refusal({ code: "invalid_operation", path, message: `${path} is not a directory.` });
+		if (realpathSync.native(path) !== path) {
+			throw new RefusalError({ code: "redirected_path", path, message: `Path ${path} must have links resolved.` });
+		}
+		if (role === "directory" && !statSync(path).isDirectory()) {
+			throw new OperationError({ code: "invalid_operation", path, message: `${path} is not a directory.` });
+		}
+		return path;
 	} catch (error) {
-		throw new Refusal(diagnostic(error, "filesystem", path));
+		if (error instanceof RefusalError || error instanceof OperationError) throw error;
+		const detail = diagnostic(error);
+		const missing = detail.causeCode === "ENOENT";
+		if (role === "policy") {
+			throw new RefusalError({ code: missing ? "missing_policy_path" : "unsupported_policy", path, ...detail });
+		}
+		if (role === "grant") throw new RefusalError({ code: "invalid_grant", path, ...detail });
+		throw new OperationError({ code: missing ? "missing_path" : "filesystem", path, ...detail });
 	}
 }
 
 function fileTarget(operation: Exclude<Operation, { kind: "run" }>, requested: Grant): string {
 	const { path, kind } = operation;
-	checkAbsolute(path);
+	checkAbsolute(path, "invalid_operation");
 	if (!matchesFileGrant(requested, kind, path)) {
-		throw new Refusal({
+		throw new RefusalError({
 			code: "invalid_grant",
 			path,
 			message: `${path} needs more access than was approved. Require an exact file grant.`,
@@ -80,39 +88,31 @@ function fileTarget(operation: Exclude<Operation, { kind: "run" }>, requested: G
 	switch (kind) {
 		case "write":
 			if ("exclusive" in operation || !(operation.content instanceof Uint8Array)) {
-				throw new Refusal({
+				throw new OperationError({
 					code: "invalid_operation",
 					path,
 					message: "A write requires bytes and does not support exclusive creation.",
 				});
 			}
-			if (!lstatSync(path, { throwIfNoEntry: false })) {
-				checkPath(dirname(path), true);
-				return dirname(path);
+			return checkPath(path, "write");
+		case "edit": {
+			if (!Array.isArray(operation.edits) || !operation.edits.length) {
+				throw new OperationError({ code: "invalid_edit", path, message: "Expected at least one edit." });
+			}
+			const editIndex = operation.edits.findIndex(
+				(edit: Edit) => !edit || typeof edit.oldText !== "string" || typeof edit.newText !== "string",
+			);
+			if (editIndex >= 0) {
+				throw new OperationError({ code: "invalid_edit", path, editIndex, message: "Expected oldText and newText." });
 			}
 			break;
-		case "edit":
-			if (
-				!Array.isArray(operation.edits) ||
-				!operation.edits.length ||
-				operation.edits.some(
-					(edit: Edit) => !edit || typeof edit.oldText !== "string" || typeof edit.newText !== "string",
-				)
-			) {
-				throw new Refusal({
-					code: "invalid_edit",
-					path,
-					message: "Expected at least one edit with oldText and newText.",
-				});
-			}
-			break;
+		}
 		case "read":
 			break;
 		default:
-			throw new Refusal({ code: "invalid_operation", message: "Unknown file operation." });
+			throw new OperationError({ code: "invalid_operation", message: "Unknown file operation." });
 	}
-	checkPath(path);
-	return path;
+	return checkPath(path, "file");
 }
 
 function checkProgram(program: string, policy: EffectivePolicy): void {
@@ -122,7 +122,7 @@ function checkProgram(program: string, policy: EffectivePolicy): void {
 		if (!statSync(path).isFile()) throw new Error(`${path} is not a program file.`);
 		accessSync(path, constants.X_OK);
 	} catch (error) {
-		throw new Refusal(diagnostic(error, "unavailable_runtime", program));
+		throw new OperationError({ code: "unavailable_runtime", path: program, ...diagnostic(error) });
 	}
 }
 
@@ -134,21 +134,26 @@ function checkArgv(argv: readonly string[]): void {
 		argv[0].startsWith("-") ||
 		argv.some((arg) => typeof arg !== "string" || arg.includes("\0"))
 	) {
-		throw new Refusal({ code: "invalid_operation", message: "A program requires a nonempty argv of strings." });
+		throw new OperationError({ code: "invalid_operation", message: "A program requires a nonempty argv of strings." });
 	}
 }
 
 function plan(backend: Backend, policy: Policy, operation: Operation, requested: Grant) {
 	const base = compilePolicy(policy);
-	for (const { path } of base.permissions) checkPath(path);
+	for (const { path } of base.permissions) checkPath(path, "policy");
 	validateGrant(requested);
+
+	if (!operation || typeof operation !== "object") {
+		throw new OperationError({ code: "invalid_operation", message: "Expected an operation." });
+	}
 
 	let argv: string[];
 	let grant: Grant;
 	if (operation.kind === "run") {
 		checkArgv(operation.argv);
-		checkPath(operation.cwd, true);
-		for (const path of [...requested.read, ...requested.write]) checkPath(path);
+		checkAbsolute(operation.cwd, "invalid_operation");
+		checkPath(operation.cwd, "directory");
+		for (const path of [...requested.read, ...requested.write]) checkPath(path, "grant");
 		argv = [...operation.argv];
 		grant = requested;
 	} else {
@@ -163,12 +168,12 @@ function plan(backend: Backend, policy: Policy, operation: Operation, requested:
 	const launch = backend.launch(argv, effective);
 	for (const path of grant.write) {
 		if (path === RUNTIME || path === launch.file) {
-			throw new Refusal({ code: "locked", path, message: `${path} is a locked executable.` });
+			throw new RefusalError({ code: "locked", path, message: `${path} is a locked executable.` });
 		}
 	}
 	if (operation.kind === "run") {
 		if (modeAt(effective.permissions, operation.cwd) === "deny") {
-			throw new Refusal({
+			throw new OperationError({
 				code: "invalid_operation",
 				path: operation.cwd,
 				message: `The sandbox hides working directory ${operation.cwd}.`,
@@ -183,27 +188,26 @@ function plan(backend: Backend, policy: Policy, operation: Operation, requested:
 
 export async function createEngine(): Promise<Engine> {
 	const backend = discoverBackend();
-	const limitations: readonly Limitation[] = Object.freeze(
-		backend.proc === "inherited" || process.platform === "darwin" ? (["host_process_visibility"] as const) : [],
-	);
+	const limitations: Limitation[] = [];
+	if (backend.proc === "inherited" || process.platform === "darwin") limitations.push("host_process_visibility");
+	if (process.platform === "darwin") limitations.push("best_effort_descendant_cleanup");
 	return {
-		async prepare(policy, operation, requested) {
+		limitations: Object.freeze(limitations),
+		async checkAccess(policy, operation, requested) {
 			try {
 				const { additional } = plan(backend, policy, operation, requested);
-				return hasGrant(additional)
-					? { is: "needs-access", grant: additional, limitations }
-					: { is: "ready", limitations };
+				return hasGrant(additional) ? { status: "needs-grant", grant: additional } : { status: "within-policy" };
 			} catch (error) {
-				return { is: "refused", reason: diagnostic(error, "unsupported_policy") };
+				return problem(error);
 			}
 		},
 		async execute(policy, operation, grant, options = {}) {
 			let launch;
 			try {
-				const prepared = plan(backend, policy, operation, grant);
-				if (operation.kind !== "run" && hasGrant(prepared.additional) && !hasGrant(grant)) {
+				const planned = plan(backend, policy, operation, grant);
+				if (operation.kind !== "run" && hasGrant(planned.additional) && !hasGrant(grant)) {
 					return {
-						is: "refused",
+						status: "refused",
 						reason: {
 							code: "invalid_grant",
 							path: operation.path,
@@ -211,13 +215,12 @@ export async function createEngine(): Promise<Engine> {
 						},
 					};
 				}
-				launch = prepared.launch;
+				launch = planned.launch;
 			} catch (error) {
-				return { is: "refused", reason: diagnostic(error, "unsupported_policy") };
+				return problem(error);
 			}
 
-			const stdout: Buffer[] = [];
-			const stderr: Buffer[] = [];
+			const output = captureOutput(options, operation.kind);
 			try {
 				const stdin =
 					operation.kind === "write"
@@ -229,21 +232,27 @@ export async function createEngine(): Promise<Engine> {
 					cwd: operation.kind === "run" ? operation.cwd : "/",
 					env: operation.kind === "run" ? options.env : { BUN_BE_BUN: "1" },
 					stdin,
-					timeout: options.timeout,
+					timeoutSeconds: options.timeoutSeconds,
 					signal: options.signal,
-					onOutput: options.onOutput ?? ((data) => stdout.push(data)),
-					onErrorOutput:
-						(operation.kind === "run" ? options.onErrorOutput : undefined) ?? ((data) => stderr.push(data)),
+					onOutput: output.onOutput,
+					onErrorOutput: output.onErrorOutput,
 				});
+				const result = output.result();
 				if (exitCode !== 0 && operation.kind !== "run") {
 					return {
-						is: "failed",
-						reason: diagnostic(failure(Buffer.concat(stderr).toString("utf8")), "filesystem", operation.path),
+						status: "failed",
+						reason: failure(new TextDecoder().decode(result.stderr), operation.path),
 					};
 				}
-				return { is: "completed", exitCode, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+				return { status: "completed", exitCode, ...result };
 			} catch (error) {
-				return { is: "failed", reason: diagnostic(error, "execution") };
+				if (error instanceof RunStopped) {
+					return { status: error.why === "timeout" ? "timed-out" : "cancelled", ...output.result() };
+				}
+				return {
+					status: "failed",
+					reason: error instanceof OperationError ? error.reason : { code: "execution", ...diagnostic(error) },
+				};
 			}
 		},
 	};
