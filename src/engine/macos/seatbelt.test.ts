@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolvePolicy } from "../policy.ts";
+import type { EffectivePolicy } from "../policy.ts";
 import { seatbeltProfile } from "./seatbelt.ts";
 
 const SERVICES =
@@ -12,43 +12,30 @@ const head = (services: string) => [
 	"(deny mach-lookup)",
 	`(allow mach-lookup ${services})`,
 	"(deny appleevent-send)",
+	"(deny signal)",
+	"(allow signal (target same-sandbox))",
+	"(deny network*)",
 ];
+const IP_NETWORK = ["(allow network* (local ip) (remote ip))"];
+const FILES = ["(deny file-write*)", '(allow file-write* (subpath "/dev"))'];
+const CLOSED: EffectivePolicy = { network: false, unixSockets: false, permissions: [] };
 
 describe("seatbeltProfile", () => {
-	it("keeps locked paths restricted below an approved writable parent", () => {
-		const policy = resolvePolicy(
+	it("denies the network, signals to other programs, every write except the writable paths, and every Mach service except a few", () => {
+		const profile = seatbeltProfile(
 			{
-				network: false,
-				paths: [
-					{ path: "/repo/private", mode: "deny", locked: true },
-					{ path: "/repo/frozen", mode: "read", locked: true },
+				...CLOSED,
+				permissions: [
+					{ path: "/repo", mode: "write" },
+					{ path: "/private/tmp", mode: "write" },
 				],
 			},
-			{ write: ["/repo", "/repo/private/key", "/repo/frozen/file"], network: false, read: [] },
+			[],
 		);
-		const profile = seatbeltProfile(policy);
-		expect(profile).toContain('(deny file-read* (subpath "/repo/private"))');
-		expect(profile).not.toContain('(allow file-read* (subpath "/repo/private/key"))');
-		expect(profile).not.toContain('(allow file-write* (subpath "/repo/frozen/file"))');
-		expect(profile.lastIndexOf('(deny file-write* (subpath "/repo/frozen"))')).toBeGreaterThan(
-			profile.indexOf('(allow file-write* (subpath "/repo"))'),
-		);
-	});
-	it("denies the network, every write except the writable paths, and every Mach service except a few", () => {
-		const profile = seatbeltProfile({
-			network: false,
-			paths: [
-				{ path: "/repo", mode: "write" },
-				{ path: "/private/tmp", mode: "write" },
-			],
-			readOnly: [],
-		});
 
 		expect(profile.split("\n")).toEqual([
 			...head(SERVICES),
-			"(deny network*)",
-			"(deny file-write*)",
-			'(allow file-write* (subpath "/dev"))',
+			...FILES,
 			'(allow file-read* (subpath "/repo"))',
 			'(allow file-write* (subpath "/repo"))',
 			'(allow file-read* (subpath "/private/tmp"))',
@@ -56,22 +43,25 @@ describe("seatbeltProfile", () => {
 		]);
 	});
 
-	it("allows more Mach services with network access, and names a path after every folder above it, with the protected paths last", () => {
-		const profile = seatbeltProfile({
-			network: true,
-			paths: [
-				{ path: "/Users/me/.ssh/known_hosts", mode: "write" },
-				{ path: "/Users/me/.ssh/config", mode: "read" },
-				{ path: "/Users/me/.ssh", mode: "deny" },
-				{ path: "/repo", mode: "write" },
-			],
-			readOnly: [{ path: "/repo/.pi" }, { path: "/repo/.git/config" }],
-		});
+	it("allows more Mach services with network access, and names a path after every folder above it, with its own programs last", () => {
+		const profile = seatbeltProfile(
+			{
+				network: true,
+				unixSockets: false,
+				permissions: [
+					{ path: "/Users/me/.ssh/known_hosts", mode: "write" },
+					{ path: "/Users/me/.ssh/config", mode: "read" },
+					{ path: "/Users/me/.ssh", mode: "deny" },
+					{ path: "/repo", mode: "write" },
+				],
+			},
+			["/repo/tools/node"],
+		);
 
 		expect(profile.split("\n")).toEqual([
 			...head(`${SERVICES} ${NETWORK_SERVICES}`),
-			"(deny file-write*)",
-			'(allow file-write* (subpath "/dev"))',
+			...IP_NETWORK,
+			...FILES,
 			'(allow file-read* (subpath "/repo"))',
 			'(allow file-write* (subpath "/repo"))',
 			'(deny file-read* (subpath "/Users/me/.ssh"))',
@@ -80,31 +70,58 @@ describe("seatbeltProfile", () => {
 			'(deny file-write* (subpath "/Users/me/.ssh/config"))',
 			'(allow file-read* (subpath "/Users/me/.ssh/known_hosts"))',
 			'(allow file-write* (subpath "/Users/me/.ssh/known_hosts"))',
-			'(deny file-write* (subpath "/repo/.pi"))',
-			'(deny file-write* (subpath "/repo/.git/config"))',
-			'(deny file-write-unlink (literal "/Users/me") (literal "/Users") (literal "/Users/me/.ssh") (literal "/repo") (literal "/repo/.git"))',
+			'(deny file-write* (subpath "/repo/tools/node"))',
+			'(deny file-write-unlink (literal "/Users/me") (literal "/Users") (literal "/Users/me/.ssh") (literal "/repo/tools") (literal "/repo"))',
+		]);
+	});
+
+	it.each([true, false])("allows connections to visible Unix sockets, with network access %s", (network) => {
+		const profile = seatbeltProfile(
+			{
+				network,
+				unixSockets: true,
+				permissions: [
+					{ path: "/repo", mode: "write" },
+					{ path: "/repo/.host", mode: "read" },
+				],
+			},
+			[],
+		);
+
+		expect(profile.split("\n")).toEqual([
+			...head(network ? `${SERVICES} ${NETWORK_SERVICES}` : SERVICES),
+			...(network ? IP_NETWORK : []),
+			"(allow system-socket (socket-domain AF_UNIX))",
+			"(allow network-bind (local unix-socket))",
+			"(allow network-outbound (remote unix-socket))",
+			...FILES,
+			'(allow file-read* (subpath "/repo"))',
+			'(allow file-write* (subpath "/repo"))',
+			'(allow network-outbound (remote unix-socket (subpath "/repo")))',
+			'(allow file-read* (subpath "/repo/.host"))',
+			'(deny file-write* (subpath "/repo/.host"))',
+			'(allow network-outbound (remote unix-socket (subpath "/repo/.host")))',
+			'(deny file-write-unlink (literal "/repo"))',
 		]);
 	});
 
 	it("holds in place the folders above a path that can only be read, so moving one cannot make it writable", () => {
-		const profile = seatbeltProfile({
-			network: true,
-			paths: [
-				{ path: "/repo", mode: "write" },
-				{ path: "/repo/third-party/vendor", mode: "read" },
-			],
-			readOnly: [],
-		});
+		const profile = seatbeltProfile(
+			{
+				...CLOSED,
+				permissions: [
+					{ path: "/repo", mode: "write" },
+					{ path: "/repo/third-party/vendor", mode: "read" },
+				],
+			},
+			[],
+		);
 
 		expect(profile.split("\n").at(-1)).toBe('(deny file-write-unlink (literal "/repo/third-party") (literal "/repo"))');
 	});
 
 	it("escapes quotes and backslashes in a path", () => {
-		const profile = seatbeltProfile({
-			network: true,
-			paths: [{ path: '/a "b"\\c', mode: "write" }],
-			readOnly: [],
-		});
+		const profile = seatbeltProfile({ ...CLOSED, permissions: [{ path: '/a "b"\\c', mode: "write" }] }, []);
 
 		expect(profile).toContain('(subpath "/a \\"b\\"\\\\c")');
 	});

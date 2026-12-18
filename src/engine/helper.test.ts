@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -14,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, expect, it } from "vitest";
-import { helperProgram } from "./helper.ts";
+import { failure, helperProgram } from "./helper.ts";
 
 const folders: string[] = [];
 afterEach(() => {
@@ -28,15 +29,14 @@ function scratch(): string {
 	return folder;
 }
 
-/** Runs the helper's write outside any sandbox, and resolves to what it reported, or to nothing when it wrote. */
-async function write(path: string, content: string): Promise<string | undefined> {
-	const [program, ...args] = helperProgram("write", path);
+async function mutate(operation: "write" | "edit", path: string, content: string): Promise<void> {
+	const [program, ...args] = helperProgram(operation, path);
 	const helper = spawn(program!, args, { cwd: "/", stdio: ["pipe", "ignore", "pipe"], env: { BUN_BE_BUN: "1" } });
 	const said: Buffer[] = [];
 	helper.stderr.on("data", (part: Buffer) => said.push(part));
 	helper.stdin.end(content);
 	const [code] = (await once(helper, "close")) as [number];
-	return code === 0 ? undefined : Buffer.concat(said).toString("utf8");
+	if (code !== 0) throw failure(Buffer.concat(said).toString("utf8"));
 }
 
 it("leaves a file as it was when the write is stopped before all of the new content has come", async () => {
@@ -53,11 +53,30 @@ it("leaves a file as it was when the write is stopped before all of the new cont
 	expect(readFileSync(target, "utf8")).toBe("old\n");
 });
 
-it("makes the folders on the way to a new file", async () => {
-	const file = join(scratch(), "a/b/notes.txt");
+it("fails without creating missing parent directories", async () => {
+	const root = scratch();
+	await expect(mutate("write", join(root, "a/b/notes.txt"), "new\n")).rejects.toMatchObject({ code: "ENOENT" });
+	expect(existsSync(join(root, "a"))).toBe(false);
+});
 
-	expect(await write(file, "new\n")).toBeUndefined();
-	expect(readFileSync(file, "utf8")).toBe("new\n");
+it("reports an ambiguous edit and leaves the file intact", async () => {
+	const file = join(scratch(), "notes.txt");
+	writeFileSync(file, "start aaaa");
+	const edits = [
+		{ oldText: "start", newText: "changed" },
+		{ oldText: "aaa", newText: "b" },
+	];
+	await expect(mutate("edit", file, JSON.stringify(edits))).rejects.toMatchObject({ code: "edit_ambiguous" });
+	expect(readFileSync(file, "utf8")).toBe("start aaaa");
+});
+
+it("leaves invalid UTF-8 intact when editing", async () => {
+	const file = join(scratch(), "binary");
+	const bytes = Buffer.from([0xff, 0x61]);
+	writeFileSync(file, bytes);
+	const edits = [{ oldText: "a", newText: "b" }];
+	await expect(mutate("edit", file, JSON.stringify(edits))).rejects.toMatchObject({ code: "invalid_edit" });
+	expect(readFileSync(file)).toEqual(bytes);
 });
 
 it.each(["config", "missing"])(
@@ -70,9 +89,7 @@ it.each(["config", "missing"])(
 		renameSync(join(root, ".git"), join(root, ".git-before"));
 		symlinkSync("elsewhere", join(root, ".git"));
 
-		const reported = await write(join(root, ".git", name), "new\n");
-
-		expect(JSON.parse(reported ?? "{}")).toMatchObject({ code: "ELOOP" });
+		await expect(mutate("write", join(root, ".git", name), "new\n")).rejects.toMatchObject({ code: "ELOOP" });
 		expect(readFileSync(join(root, "elsewhere/config"), "utf8")).toBe("theirs\n");
 	},
 );

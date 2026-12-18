@@ -1,6 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Policy } from "../engine/policy.ts";
-import { isRecord } from "../engine/access.ts";
+import type { Policy } from "../../engine/index.ts";
 import {
 	stage,
 	type Stage,
@@ -103,8 +102,8 @@ export function parseVerdict(text: string): Verdict | undefined {
 }
 
 export function isVerdict(value: unknown): value is Verdict {
-	if (!isRecord(value)) return false;
-	const { outcome, risk_level, user_authorization, rationale } = value;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const { outcome, risk_level, user_authorization, rationale } = value as Record<string, unknown>;
 	return (
 		(outcome === "allow" || outcome === "deny") &&
 		RISK_LEVELS.some((level) => level === risk_level) &&

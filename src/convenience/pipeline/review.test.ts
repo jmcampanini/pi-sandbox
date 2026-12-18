@@ -1,3 +1,5 @@
+import { NO_GRANTS } from "../../engine/index.ts";
+import { sandbox } from "./sandbox.ts";
 import { describe, expect, it } from "vitest";
 import {
 	type Answer,
@@ -15,7 +17,7 @@ import {
 const REQUEST: ReviewRequest = {
 	id: "call-1",
 	action: { kind: "run", command: "git push", cwd: "/repo" },
-	access: "sandbox",
+	access: NO_GRANTS,
 };
 type Reply = Outcome | Ask;
 
@@ -55,7 +57,7 @@ const asker = (id: string, options: Partial<Stage> = {}) =>
 			if (answer === undefined) return { outcome: "ask", question: QUESTION };
 			if ("unanswered" in answer) return { outcome: "pass", reason: "Nobody could be asked." };
 			return answer.choice === "yes"
-				? { outcome: "approve", access: "sandbox", reason: "the user said yes" }
+				? { outcome: "approve", access: NO_GRANTS, reason: "the user said yes" }
 				: { outcome: "deny", reason: answer.text ?? "the user said no" };
 		},
 		options,
@@ -101,12 +103,12 @@ describe("review", () => {
 
 	it("approves with the access the deciding stage gave, and records what that stage left", async () => {
 		const verdict = { risk_level: "low" };
-		const approval = { outcome: "approve", access: "sandbox", reason: "fine", data: verdict } as const;
+		const approval = { outcome: "approve", access: NO_GRANTS, reason: "fine", data: verdict } as const;
 
 		expect(await review(REQUEST, [stage("model", approval)])).toEqual({
 			request: REQUEST,
 			steps: [{ stage: "model", outcome: approval }],
-			state: { is: "approved", by: "model", access: "sandbox", reason: "fine" },
+			state: { is: "approved", by: "model", access: NO_GRANTS, reason: "fine" },
 		});
 	});
 
@@ -121,7 +123,7 @@ describe("review", () => {
 
 		const reviewed = await review(REQUEST, [
 			stage("model", opinion, { advisory: true }),
-			stage("human", { outcome: "approve", access: "sandbox", reason: "approved by user" }),
+			stage("human", { outcome: "approve", access: NO_GRANTS, reason: "approved by user" }),
 		]);
 
 		expect(reviewed.steps[0]).toEqual({ stage: "model", outcome: opinion, advisory: true });
@@ -129,7 +131,7 @@ describe("review", () => {
 	});
 
 	it("denies when a stage fails, and never reaches the stages after it", async () => {
-		const human = stage("human", { outcome: "approve", access: "sandbox", reason: "ok" });
+		const human = stage("human", { outcome: "approve", access: NO_GRANTS, reason: "ok" });
 
 		expect(await review(REQUEST, [stage("model", fails), human])).toEqual({
 			request: REQUEST,
@@ -159,7 +161,7 @@ describe("review", () => {
 	it("records the failure of an advisory stage and keeps going", async () => {
 		const reviewed = await review(REQUEST, [
 			stage("model", fails, { advisory: true }),
-			stage("human", { outcome: "approve", access: "sandbox", reason: "ok" }),
+			stage("human", { outcome: "approve", access: NO_GRANTS, reason: "ok" }),
 		]);
 
 		expect(reviewed.steps[0]).toEqual({
@@ -194,7 +196,7 @@ describe("a review that stops at a question", () => {
 
 		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages);
 
-		expect(reviewed.state).toEqual({ is: "approved", by: "human", access: "sandbox", reason: "the user said yes" });
+		expect(reviewed.state).toEqual({ is: "approved", by: "human", access: NO_GRANTS, reason: "the user said yes" });
 		expect(reviewed.steps.map((step) => step.stage)).toEqual(["rules", "human"]);
 		expect(human.answers).toEqual([undefined, { choice: "yes" }]);
 		expect(before.saw).toHaveLength(1);
@@ -202,7 +204,7 @@ describe("a review that stops at a question", () => {
 	});
 
 	it("lets the stages after decide when the stage that asked passes on its answer", async () => {
-		const after = stage("model", { outcome: "approve", access: "sandbox", reason: "low risk" });
+		const after = stage("model", { outcome: "approve", access: NO_GRANTS, reason: "low risk" });
 		const stages = [asker("human"), after];
 
 		const reviewed = await resume(await waitingAt(stages), { unanswered: "nobody" }, stages);
@@ -248,11 +250,12 @@ describe("a review that stops at a question", () => {
 });
 
 it.each([
-	["edit", { network: false, read: ["/file"], write: [] }],
-	["read", { network: true, read: ["/file"], write: [] }],
-	["read", { network: false, read: [], write: ["/file"] }],
-	["write", { network: false, read: [], write: ["/other"] }],
-	["write", { network: false, read: ["/other"], write: ["/file"] }],
+	["edit", { network: false, unixSockets: true, read: [], write: ["/file"] }],
+	["edit", { network: false, unixSockets: false, read: ["/file"], write: [] }],
+	["read", { network: true, unixSockets: false, read: ["/file"], write: [] }],
+	["read", { network: false, unixSockets: false, read: [], write: ["/file"] }],
+	["write", { network: false, unixSockets: false, read: [], write: ["/other"] }],
+	["write", { network: false, unixSockets: false, read: ["/other"], write: ["/file"] }],
 ] as const)("rejects a mismatched %s escalation before asking a reviewer", async (kind, access) => {
 	const human = asker("human");
 	const request: ReviewRequest = {
@@ -261,8 +264,22 @@ it.each([
 			kind === "edit"
 				? { kind, path: "/file", edits: [{ oldText: "a", newText: "b" }] }
 				: { kind, path: "/file", content: "+" },
-		access: { network: access.network, read: [...access.read], write: [...access.write] },
+		access,
 	};
 	await expect(review(request, [human])).rejects.toThrow("access");
+	expect(human.saw).toEqual([]);
+});
+
+it("requires review for Unix sockets alone even after a JSON round trip", async () => {
+	const plain = JSON.parse(JSON.stringify(REQUEST)) as ReviewRequest;
+	expect((await review(plain, [sandbox()])).state.is).toBe("approved");
+	const sockets = { ...plain, access: { ...NO_GRANTS, unixSockets: true } };
+	expect((await review(sockets, [sandbox()])).state.is).toBe("denied");
+});
+
+it("rejects an old exclusive write before asking for an overwrite", async () => {
+	const action = { kind: "write" as const, path: "/file", content: "text", exclusive: true };
+	const human = asker("human");
+	await expect(review({ ...REQUEST, action }, [human])).rejects.toThrow("Exclusive");
 	expect(human.saw).toEqual([]);
 });

@@ -32,20 +32,21 @@ const SECOND_ARGUMENT = 24;
 type Step = { label?: string; code: number; value: number; yes?: string; no?: string };
 
 /**
- * A seccomp program for Bubblewrap's `--seccomp` that keeps a command away from Unix sockets, or undefined
- * when this architecture has none. A read-only mount does not stop a connection to a socket file, and services
- * that listen on one, such as the user's systemd and D-Bus, would run commands outside the sandbox.
+ * A seccomp program for Bubblewrap's `--seccomp`, or undefined when this architecture has none. It kills a call
+ * made under another architecture's numbers, which the rules below would not recognise, and refuses io_uring,
+ * which makes calls no filter sees.
  *
- * `socket` may not open a Unix socket. `socketpair` may make only the connected kinds, stream and seqpacket,
- * which programs use to talk to their own children: a datagram socket, which is also what a raw one becomes,
- * can be pointed at a socket file after it is made. io_uring is refused, because it can open a socket
- * without either call.
+ * Without `unixSockets` it also keeps a command away from Unix sockets. A read-only mount does not stop a
+ * connection to a socket file, and services that listen on one, such as the user's systemd and D-Bus, would run
+ * commands outside the sandbox. `socket` may not open a Unix socket. `socketpair` may make only the connected
+ * kinds, stream and seqpacket, which programs use to talk to their own children: a datagram socket, which is also
+ * what a raw one becomes, can be pointed at a socket file after it is made.
  */
-export function unixSocketFilter(arch: NodeJS.Architecture): Buffer | undefined {
+export function seccompFilter(arch: NodeJS.Architecture, unixSockets: boolean): Buffer | undefined {
 	const target = ARCHITECTURES[arch];
 	if (target === undefined) return undefined;
 
-	return assemble([
+	const everyCall: Step[] = [
 		{ code: LOAD, value: ARCHITECTURE },
 		{ code: IF_EQUAL, value: target.audit, yes: "known architecture", no: "next" },
 		{ code: RETURN, value: KILL_PROCESS },
@@ -54,6 +55,11 @@ export function unixSocketFilter(arch: NodeJS.Architecture): Buffer | undefined 
 		{ code: RETURN, value: KILL_PROCESS },
 		{ label: "native call", code: IF_EQUAL, value: target.ioUringSetup, yes: "next", no: "not io_uring" },
 		{ code: RETURN, value: FAIL_WITH | ENOSYS },
+	];
+	if (unixSockets) return assemble([...everyCall, { label: "not io_uring", code: RETURN, value: ALLOW }]);
+
+	return assemble([
+		...everyCall,
 		{ label: "not io_uring", code: IF_EQUAL, value: target.socket, yes: "next", no: "not socket" },
 		{ code: LOAD, value: FIRST_ARGUMENT },
 		{ code: IF_EQUAL, value: AF_UNIX, yes: "refuse", no: "allow" },

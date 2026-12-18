@@ -1,4 +1,3 @@
-import { describeAccess } from "../engine/access.ts";
 import {
 	stage,
 	type Stage,
@@ -84,25 +83,23 @@ function questionAbout(request: ReviewRequest, steps: readonly Step[], limits: Q
 }
 
 /** What is asked, on one line, or with each thing on a line of its own when there are several to read through. */
-function asked(request: ReviewRequest): string[] {
-	const { access } = request;
-	if (request.action.kind === "read") return [`Read this file with ${describeAccess(access)}?`];
-	if (request.action.kind === "edit") return [`Edit this file with ${describeAccess(access)}?`];
-	if (request.action.kind === "write") {
-		const verb = request.action.exclusive ? "Create" : "Create or overwrite";
-		return [`${verb} this file with ${describeAccess(access)}?`];
-	}
-
-	const extras =
-		typeof access === "string"
-			? []
-			: [
-					...(access.network ? ["network"] : []),
-					...access.write.map((path) => `write ${path}`),
-					...access.read.map((path) => `read ${path}`),
-				];
-	if (extras.length < 2) return [`Run this command with ${describeAccess(access)}?`];
-	return ["Run this command with the sandbox plus all of this?", ...extras.map((extra) => `  ${extra}`)];
+function asked({ action, access }: ReviewRequest): string[] {
+	const extras = [
+		...(access.network ? ["network"] : []),
+		...(access.unixSockets ? ["Unix sockets"] : []),
+		...access.write.map((path) => `write ${path}`),
+		...access.read.map((path) => `read ${path}`),
+	];
+	if (action.kind === "run" && extras.length > 1)
+		return ["Run this command with the sandbox plus all of this?", ...extras.map((extra) => `  ${extra}`)];
+	const subject = {
+		read: "Read this file",
+		edit: "Edit this file",
+		write: "Create or overwrite this file",
+		run: "Run this command",
+	}[action.kind];
+	const scope = extras.length ? `the sandbox plus ${extras.join("; ")}` : "the default sandbox";
+	return [`${subject} with ${scope}?`];
 }
 
 function subject(request: ReviewRequest): string {

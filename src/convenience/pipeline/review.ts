@@ -1,14 +1,14 @@
-import { type Access, matchesFileAccess } from "../engine/access.ts";
+import { type Edit, type Grant, matchesFileGrant } from "../../engine/index.ts";
 
-export type Edit = { oldText: string; newText: string };
+export type { Edit };
 
 export type Action =
 	| { kind: "run"; command: string; cwd: string }
 	| { kind: "read"; path: string }
-	| { kind: "write"; path: string; content: string; exclusive?: boolean }
+	| { kind: "write"; path: string; content: string }
 	| { kind: "edit"; path: string; edits: Edit[] };
 
-export type ReviewRequest = { id: string; action: Action; access: Access; reason?: string };
+export type ReviewRequest = { id: string; action: Action; access: Grant; reason?: string };
 
 export function actionName({ action }: ReviewRequest): "command" | "read" | "change" {
 	return action.kind === "run" ? "command" : action.kind === "read" ? "read" : "change";
@@ -34,7 +34,7 @@ export type Answer = { choice?: string; text?: string } | { unanswered: "dismiss
 
 /** Any outcome may leave `data` for later stages and for the stored review. */
 export type Outcome =
-	| { outcome: "approve"; access: Access; reason: string; data?: Json }
+	| { outcome: "approve"; access: Grant; reason: string; data?: Json }
 	| { outcome: "deny"; reason: string; data?: Json }
 	| { outcome: "pass"; reason?: string; data?: Json };
 
@@ -57,7 +57,7 @@ export type Step = {
 export type Approved = {
 	is: "approved";
 	by: string;
-	access: Access;
+	access: Grant;
 	reason: string;
 };
 
@@ -134,7 +134,9 @@ async function runFrom(
 	if (new Set(stages.map((stage) => stage.id)).size !== stages.length)
 		throw new Error("Each stage needs a unique ID so questions can be resumed.");
 	const { action, access } = request;
-	if (action.kind !== "run" && !matchesFileAccess(access, action.kind, action.path))
+	if (action.kind === "write" && "exclusive" in action && action.exclusive)
+		throw new Error("Exclusive creation is no longer supported. Submit a new review.");
+	if (action.kind !== "run" && !matchesFileGrant(access, action.kind, action.path))
 		throw new Error(
 			`A ${action.kind} can request only ${action.kind === "read" ? "read" : "write"} access to ${action.path}.`,
 		);

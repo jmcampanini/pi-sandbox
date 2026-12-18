@@ -1,11 +1,11 @@
-import { type Access, covers, intersectAccess } from "../engine/access.ts";
-import type { Policy, PathRule } from "../engine/policy.ts";
+import { NO_GRANTS, type Grant, type Policy, type PathRule } from "../../engine/index.ts";
+import { covers, intersectAccess } from "./access.ts";
 import { stage, type Stage, type StageOptions, type Outcome } from "./review.ts";
 import { readCommandLine } from "./shell.ts";
 
 /** Matches any command that starts with `words`. */
 export type Rule = { words: string[] } & (
-	| { outcome: "approve"; access: Access }
+	| { outcome: "approve"; access: Grant }
 	| { outcome: "deny"; reason?: string }
 	/** Harmless next to an approved command, and never a reason to approve a line by itself. */
 	| { outcome: "helper" }
@@ -14,7 +14,7 @@ export type Rule = { words: string[] } & (
 export function reviewWithRules(
 	rules: readonly Rule[],
 	command: string,
-	requested: Access = "sandbox",
+	requested: Grant = NO_GRANTS,
 	paths: readonly PathRule[] = [],
 ): Outcome {
 	const line = readCommandLine(command);

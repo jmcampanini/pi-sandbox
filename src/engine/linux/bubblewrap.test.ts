@@ -1,50 +1,66 @@
 import { describe, expect, it } from "vitest";
-import { chooseProcMount, type PathKind, planBubblewrap, type ProcMount } from "./bubblewrap.ts";
-import type { ResolvedPolicy as Policy } from "../policy.ts";
+import { chooseProcMount, type Host, type PathKind, planBubblewrap, type ProcMount } from "./bubblewrap.ts";
+import type { EffectivePolicy } from "../policy.ts";
 
-const BASE = ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--die-with-parent"];
-const POLICY: Policy = { network: true, paths: [], readOnly: [] };
+const BASE = [
+	"--unshare-user",
+	"--ro-bind",
+	"/",
+	"/",
+	"--dev",
+	"/dev",
+	"--unshare-pid",
+	"--proc",
+	"/proc",
+	"--die-with-parent",
+];
+const INHERITED_BASE = BASE.filter((arg) => arg !== "--proc" && arg !== "/proc");
+const POLICY: EffectivePolicy = { network: true, unixSockets: false, permissions: [] };
 
 const kinds =
 	(known: Record<string, PathKind>) =>
 	(path: string): PathKind =>
 		known[path] ?? "missing";
+const host = (known: Record<string, PathKind> = {}, extra: Partial<Host> = {}): Host => ({
+	proc: "own",
+	kindOf: kinds(known),
+	kept: [],
+	...extra,
+});
 
 describe("planBubblewrap", () => {
 	it("mounts everything read-only and cuts the network", () => {
-		expect(planBubblewrap({ ...POLICY, network: false }, kinds({}))).toEqual({
-			args: [...BASE, "--unshare-net"],
-		});
+		expect(planBubblewrap({ ...POLICY, network: false }, host())).toEqual([...BASE, "--unshare-net"]);
 	});
 
-	it("binds every writable path without silently skipping missing sources", () => {
-		const plan = planBubblewrap(
+	it("binds every writable path", () => {
+		const args = planBubblewrap(
 			{
 				...POLICY,
-				paths: [
+				permissions: [
 					{ path: "/tmp", mode: "write" },
 					{ path: "/repo", mode: "write" },
 				],
 			},
-			kinds({}),
+			host(),
 		);
 
-		expect(plan.args).toEqual([...BASE, "--bind", "/tmp", "/tmp", "--bind", "/repo", "/repo"]);
+		expect(args).toEqual([...BASE, "--bind", "/tmp", "/tmp", "--bind", "/repo", "/repo"]);
 	});
 
 	it("covers a hidden folder with an unreadable empty one and a hidden file with an empty one", () => {
-		const plan = planBubblewrap(
+		const args = planBubblewrap(
 			{
 				...POLICY,
-				paths: [
+				permissions: [
 					{ path: "/home/me/.ssh", mode: "deny" },
 					{ path: "/home/me/.netrc", mode: "deny" },
 				],
 			},
-			kinds({ "/home/me/.ssh": "folder", "/home/me/.netrc": "file" }),
+			host({ "/home/me/.ssh": "folder", "/home/me/.netrc": "file" }),
 		);
 
-		expect(plan.args).toEqual([
+		expect(args).toEqual([
 			...BASE,
 			"--perms",
 			"0000",
@@ -57,20 +73,20 @@ describe("planBubblewrap", () => {
 	});
 
 	it("mounts a path after every folder above it, whatever order the rules come in", () => {
-		const plan = planBubblewrap(
+		const args = planBubblewrap(
 			{
 				...POLICY,
-				paths: [
+				permissions: [
 					{ path: "/home/me/project/vendor/patches", mode: "write" },
 					{ path: "/home/me/project/vendor", mode: "read" },
 					{ path: "/home/me/project", mode: "write" },
 					{ path: "/home/me", mode: "deny" },
 				],
 			},
-			kinds({ "/home/me": "folder" }),
+			host({ "/home/me": "folder" }),
 		);
 
-		expect(plan.args).toEqual([
+		expect(args).toEqual([
 			...BASE,
 			"--perms",
 			"0111",
@@ -89,20 +105,20 @@ describe("planBubblewrap", () => {
 	});
 
 	it("lets a hidden folder be entered only when a path inside it is open", () => {
-		const plan = planBubblewrap(
+		const args = planBubblewrap(
 			{
 				...POLICY,
-				paths: [
+				permissions: [
 					{ path: "/home/me/.ssh", mode: "deny" },
 					{ path: "/home/me/.ssh2", mode: "deny" },
 					{ path: "/home/me/.ssh2/keys", mode: "deny" },
 					{ path: "/home/me/.ssh/config", mode: "read" },
 				],
 			},
-			kinds({ "/home/me/.ssh": "folder", "/home/me/.ssh2": "folder", "/home/me/.ssh2/keys": "folder" }),
+			host({ "/home/me/.ssh": "folder", "/home/me/.ssh2": "folder", "/home/me/.ssh2/keys": "folder" }),
 		);
 
-		expect(plan.args).toEqual([
+		expect(args).toEqual([
 			...BASE,
 			"--perms",
 			"0111",
@@ -123,96 +139,164 @@ describe("planBubblewrap", () => {
 	});
 
 	it("rejects a vanished deny target instead of omitting its mask", () => {
-		expect(() => planBubblewrap({ ...POLICY, paths: [{ path: "/hidden", mode: "deny" }] }, kinds({}))).toThrow(
+		expect(() => planBubblewrap({ ...POLICY, permissions: [{ path: "/hidden", mode: "deny" }] }, host())).toThrow(
 			"/hidden",
 		);
 	});
 
-	it("keeps the sandbox's own /dev and /proc whatever a rule says about them or about a folder above them", () => {
-		const plan = planBubblewrap(
+	it("holds in place every writable folder above a path that is read-only or hidden", () => {
+		const args = planBubblewrap(
 			{
 				...POLICY,
-				paths: [
-					{ path: "/", mode: "read" },
-					{ path: "/proc", mode: "read" },
-					{ path: "/dev", mode: "write" },
+				permissions: [
+					{ path: "/repo", mode: "write" },
+					{ path: "/repo/.git/hooks", mode: "read" },
+					{ path: "/repo/a/b/secret", mode: "deny" },
 				],
 			},
-			kinds({}),
+			host({ "/repo/a/b/secret": "file" }),
 		);
 
-		expect(plan.args).toEqual([...BASE, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
-	});
-
-	it("keeps the host's /proc, read-only, when it cannot mount its own, under a rule that reads a folder above it", () => {
-		const plan = planBubblewrap({ ...POLICY, paths: [{ path: "/", mode: "read" }] }, kinds({}), "inherited");
-
-		expect(plan.args).toEqual([
+		expect(args).toEqual([
+			...BASE,
+			"--bind",
+			"/repo",
+			"/repo",
+			"--bind",
+			"/repo/a",
+			"/repo/a",
+			"--bind",
+			"/repo/a/b",
+			"/repo/a/b",
+			"--bind",
+			"/repo/.git",
+			"/repo/.git",
 			"--ro-bind",
-			"/",
-			"/",
-			"--dev",
-			"/dev",
-			"--unshare-pid",
-			"--die-with-parent",
+			"/repo/.git/hooks",
+			"/repo/.git/hooks",
 			"--ro-bind",
-			"/",
-			"/",
-			"--dev",
-			"/dev",
+			"/dev/null",
+			"/repo/a/b/secret",
 		]);
 	});
 
-	it.each(["/", "/proc/sys"])("refuses to make %s writable when it keeps the host's /proc", (path) => {
-		expect(() => planBubblewrap({ ...POLICY, paths: [{ path, mode: "write" }] }, kinds({}), "inherited")).toThrow(
-			`${path} cannot be writable in the sandbox on this machine`,
+	it("keeps the sandbox's own programs read-only and in place under a writable folder, and hidden under a hidden one", () => {
+		const kept = ["/opt/node/bin/node", "/usr/bin/bwrap"];
+		const known = { "/usr": "folder" } as const;
+
+		const writable = planBubblewrap(
+			{ ...POLICY, permissions: [{ path: "/opt", mode: "write" }] },
+			host(known, { kept }),
 		);
+		const hidden = planBubblewrap({ ...POLICY, permissions: [{ path: "/usr", mode: "deny" }] }, host(known, { kept }));
+
+		expect(writable).toEqual([
+			...BASE,
+			"--bind",
+			"/opt",
+			"/opt",
+			"--bind",
+			"/opt/node",
+			"/opt/node",
+			"--bind",
+			"/opt/node/bin",
+			"/opt/node/bin",
+			"--ro-bind",
+			"/usr/bin/bwrap",
+			"/usr/bin/bwrap",
+			"--ro-bind",
+			"/opt/node/bin/node",
+			"/opt/node/bin/node",
+		]);
+		expect(hidden).toEqual([
+			...BASE,
+			"--perms",
+			"0000",
+			"--tmpfs",
+			"/usr",
+			"--ro-bind",
+			"/opt/node/bin/node",
+			"/opt/node/bin/node",
+		]);
 	});
 
-	it("hides a hidden path that is also protected, instead of binding its contents back", () => {
-		const plan = planBubblewrap(
+	it("keeps the sandbox's own /dev and /proc under a rule that reads or writes them or a folder above them", () => {
+		const args = planBubblewrap(
 			{
 				...POLICY,
-				paths: [{ path: "/repo/.git/config", mode: "deny" }],
-				readOnly: [{ path: "/repo/.git/config" }],
-			},
-			kinds({ "/repo/.git": "folder", "/repo/.git/config": "file" }),
-		);
-
-		expect(plan.args).toEqual([...BASE, "--ro-bind", "/dev/null", "/repo/.git/config"]);
-	});
-
-	it("leaves a protected path inside a hidden folder hidden, and protects it once a rule opens the folder it is in", () => {
-		const readOnly = [{ path: "/work/repo/.pi" }];
-		const known = kinds({ "/work": "folder", "/work/repo": "folder", "/work/repo/.pi": "folder" });
-
-		const hidden = planBubblewrap({ ...POLICY, paths: [{ path: "/work", mode: "deny" }], readOnly }, known);
-		const opened = planBubblewrap(
-			{
-				...POLICY,
-				paths: [
-					{ path: "/work", mode: "deny" },
-					{ path: "/work/repo", mode: "write" },
+				permissions: [
+					{ path: "/", mode: "write" },
+					{ path: "/proc", mode: "read" },
+					{ path: "/dev", mode: "write" },
+					{ path: "/dev/shm/frozen", mode: "read" },
 				],
-				readOnly,
 			},
-			known,
+			host(),
 		);
 
-		expect(hidden.args).toEqual([...BASE, "--perms", "0000", "--tmpfs", "/work"]);
-		expect(opened.args).toEqual([
+		expect(args).toEqual([
+			...BASE,
+			"--bind",
+			"/",
+			"/",
+			"--dev",
+			"/dev",
+			"--proc",
+			"/proc",
+			"--bind",
+			"/dev/shm",
+			"/dev/shm",
+			"--ro-bind",
+			"/dev/shm/frozen",
+			"/dev/shm/frozen",
+		]);
+	});
+
+	it("gives a sandbox with everything hidden its own /dev and /proc back, and hides either one that is named", () => {
+		const known = { "/": "folder", "/proc": "folder" } as const;
+
+		expect(planBubblewrap({ ...POLICY, permissions: [{ path: "/", mode: "deny" }] }, host(known))).toEqual([
 			...BASE,
 			"--perms",
 			"0111",
 			"--tmpfs",
-			"/work",
-			"--bind",
-			"/work/repo",
-			"/work/repo",
-			"--ro-bind",
-			"/work/repo/.pi",
-			"/work/repo/.pi",
+			"/",
+			"--dev",
+			"/dev",
+			"--proc",
+			"/proc",
 		]);
+		expect(planBubblewrap({ ...POLICY, permissions: [{ path: "/proc", mode: "deny" }] }, host(known))).toEqual([
+			...BASE,
+			"--perms",
+			"0000",
+			"--tmpfs",
+			"/proc",
+		]);
+	});
+
+	it.each(["read", "write"] as const)(
+		"refuses to bring part of the host's /proc into the sandbox's own to %s",
+		(mode) => {
+			expect(() => planBubblewrap({ ...POLICY, permissions: [{ path: "/proc/1234", mode }] }, host())).toThrow(
+				"/proc/1234 cannot be opened in the sandbox",
+			);
+		},
+	);
+
+	it("keeps the host's /proc, read-only, when it cannot mount its own, under a rule that reads a folder above it", () => {
+		const args = planBubblewrap(
+			{ ...POLICY, permissions: [{ path: "/", mode: "read" }] },
+			host({}, { proc: "inherited" }),
+		);
+
+		expect(args).toEqual([...INHERITED_BASE, "--ro-bind", "/", "/", "--dev", "/dev"]);
+	});
+
+	it.each(["/", "/proc", "/proc/sys"])("refuses to make %s writable when it keeps the host's /proc", (path) => {
+		expect(() =>
+			planBubblewrap({ ...POLICY, permissions: [{ path, mode: "write" }] }, host({}, { proc: "inherited" })),
+		).toThrow(`${path} cannot be writable in the sandbox on this machine`);
 	});
 });
 

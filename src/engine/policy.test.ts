@@ -1,188 +1,172 @@
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { pinPath, type Policy, redirected, replaceableLink, resolvePolicy } from "./policy.ts";
+import { describe, expect, it } from "vitest";
+import { applyGrant, compilePolicy, modeAt, NO_GRANTS, type Grant, type Policy, validateGrant } from "./policy.ts";
 
-describe("resolvePolicy", () => {
-	let root: string;
-	let home: string;
-	let cwd: string;
-	let settings: Policy;
+const base: Policy = {
+	network: false,
+	unixSockets: false,
+	paths: [
+		{ path: "/home/project", mode: "write" },
+		{ path: "/home/project/.pi", mode: "read", locked: true },
+		{ path: "/scratch", mode: "write" },
+		{ path: "/home/.ssh", mode: "deny" },
+		{ path: "/home/.aws", mode: "deny" },
+	],
+};
+const empty: Policy = { network: false, unixSockets: false, paths: [] };
+const resolve = (grant: Grant, policy = base) => applyGrant(policy, compilePolicy(policy), grant);
 
-	beforeEach(() => {
-		root = realpathSync(mkdtempSync(join(tmpdir(), "sandbox-policy-")));
-		home = join(root, "home");
-		cwd = join(home, "project");
-		mkdirSync(join(home, ".ssh"), { recursive: true });
-		mkdirSync(cwd);
-		settings = {
+describe("permission compilation", () => {
+	it("rejects duplicate declarations instead of losing a lock", () => {
+		const paths = [
+			{ path: "/work", mode: "deny", locked: true },
+			{ path: "/work", mode: "read" },
+		] as const;
+		expect(() => compilePolicy({ ...empty, paths })).toThrow(/duplicate/i);
+	});
+
+	it("rejects locked writes", () => {
+		const invalid: unknown = { ...empty, paths: [{ path: "/work", mode: "write", locked: true }] };
+		expect(() => compilePolicy(invalid as Policy)).toThrow(/lock/i);
+	});
+
+	it("rejects malformed policies and grants from untyped callers", () => {
+		for (const invalid of [
+			{ network: false, paths: [] },
+			{ ...empty, network: "false" },
+			{ ...empty, paths: [null] },
+			{ ...empty, paths: [{ path: "/work", mode: "allow" }] },
+			{ ...empty, paths: [{ path: "/work", mode: "read", locked: "false" }] },
+		] as unknown[]) {
+			expect(() => compilePolicy(invalid as Policy)).toThrow(
+				expect.objectContaining({ reason: expect.objectContaining({ code: "invalid_policy" }) }),
+			);
+		}
+		for (const invalid of [
+			"sandbox",
+			{ network: false, read: [], write: [] },
+			{ ...NO_GRANTS, unixSockets: 1 },
+			{ ...NO_GRANTS, read: "/" },
+		] as unknown[]) {
+			expect(() => validateGrant(invalid as Grant)).toThrow(
+				expect.objectContaining({ reason: expect.objectContaining({ code: "invalid_grant" }) }),
+			);
+		}
+	});
+
+	it.each(["relative", "/project/../other", "/project/", "/project\0/other"])(
+		"rejects noncanonical input %j even when permission would be redundant",
+		(path) => {
+			expect(() => compilePolicy({ ...base, paths: [{ path, mode: "read" }] })).toThrow(/absolute path/);
+			expect(() => validateGrant({ ...NO_GRANTS, read: [path] })).toThrow(/absolute path/);
+		},
+	);
+
+	it("eliminates redundant grants in either order", () => {
+		for (const write of [
+			["/work/out", "/work"],
+			["/work", "/work/out"],
+		]) {
+			const { effective, additional } = resolve({ ...NO_GRANTS, write }, empty);
+			expect(effective.permissions).toEqual([{ path: "/work", mode: "write" }]);
+			expect(additional.write).toEqual(["/work"]);
+		}
+	});
+
+	it("leaves Git permissions to the caller", () => {
+		expect(modeAt(compilePolicy(empty).permissions, "/home/project/.git")).toBe("read");
+		expect(modeAt(compilePolicy(base).permissions, "/home/project/.git")).toBe("write");
+	});
+
+	it("resolves the default policy with no grant or second protection list", () => {
+		expect(resolve(NO_GRANTS).effective).toEqual({
 			network: false,
-
-			paths: [
-				{ path: cwd, mode: "write" },
-				{ path: join(cwd, ".pi"), mode: "read", locked: true },
+			unixSockets: false,
+			permissions: [
 				{ path: "/scratch", mode: "write" },
-				{ path: join(home, ".ssh"), mode: "deny" },
-				{ path: join(home, ".aws"), mode: "deny" },
+				{ path: "/home/.aws", mode: "deny" },
+				{ path: "/home/.ssh", mode: "deny" },
+				{ path: "/home/project", mode: "write" },
+				{ path: "/home/project/.pi", mode: "read" },
+			],
+		});
+	});
+
+	it("retains only the requested permissions beyond the baseline", () => {
+		const grant = { network: true, unixSockets: true, write: ["/home/.npm", "/home/project/out"], read: ["/scratch"] };
+		const { effective, additional } = resolve(grant, { ...base, network: true });
+		expect(additional).toEqual({ network: false, unixSockets: true, write: ["/home/.npm"], read: [] });
+		expect(effective.network).toBe(true);
+		expect(effective.unixSockets).toBe(true);
+		expect(modeAt(effective.permissions, "/home/.npm")).toBe("write");
+		expect(modeAt(effective.permissions, "/scratch")).toBe("write");
+	});
+
+	it("never reduces existing or newly granted writes with a read grant", () => {
+		const { effective, additional } = resolve({
+			...NO_GRANTS,
+			write: ["/home/.ssh"],
+			read: ["/home/.ssh/config", "/home/project/src"],
+		});
+		expect(modeAt(effective.permissions, "/home/.ssh/config")).toBe("write");
+		expect(modeAt(effective.permissions, "/home/project/src")).toBe("write");
+		expect(additional.read).toEqual([]);
+	});
+
+	it("opens only the named descendants inside a hidden directory", () => {
+		const { effective } = resolve({ ...NO_GRANTS, write: ["/home/.ssh/known_hosts"], read: ["/home/.ssh/config"] });
+		expect(modeAt(effective.permissions, "/home/.ssh/known_hosts")).toBe("write");
+		expect(modeAt(effective.permissions, "/home/.ssh/config")).toBe("read");
+		expect(modeAt(effective.permissions, "/home/.ssh/other")).toBe("deny");
+	});
+
+	it("respects narrower rules beneath an approved parent", () => {
+		const { effective } = resolve({ ...NO_GRANTS, write: ["/home"], read: ["/home/.ssh"] });
+		expect(modeAt(effective.permissions, "/home/.ssh")).toBe("read");
+		expect(modeAt(effective.permissions, "/home/.aws")).toBe("deny");
+		expect(modeAt(effective.permissions, "/home/project/.pi")).toBe("read");
+		expect(modeAt(effective.permissions, "/home/project2")).toBe("write");
+	});
+
+	it("discards overrides beneath a locked deny and rejects explicit grants there", () => {
+		const policy: Policy = {
+			...empty,
+			paths: [
+				{ path: "/work/private", mode: "deny", locked: true },
+				{ path: "/work/private/secret", mode: "write" },
 			],
 		};
-	});
-
-	afterEach(() => {
-		rmSync(root, { recursive: true });
-	});
-
-	it("gives the default sandbox the base's rules and keeps the protected folder read-only", () => {
-		expect(resolvePolicy(settings, "sandbox")).toEqual({
-			network: false,
-			paths: settings.paths,
-			readOnly: [{ path: join(cwd, ".pi") }],
-		});
-	});
-
-	it("adds a rule for each path the access grants beyond what the settings give", () => {
-		const access = { network: true, write: [join(home, ".npm"), join(cwd, "out")], read: [] };
-
-		const policy = resolvePolicy(settings, access);
-
-		expect(policy.network).toBe(true);
-		expect(policy.paths).toEqual([...settings.paths, { path: join(home, ".npm"), mode: "write" }]);
-	});
-
-	it("never takes reach away: a read grant leaves a writable path writable", () => {
-		const access = { network: false, write: [], read: [cwd, join(cwd, "src")] };
-
-		expect(resolvePolicy(settings, access).paths).toEqual(settings.paths);
-	});
-
-	it("never takes reach away: a read grant inside a folder granted for writing leaves it all writable", () => {
-		const access = { network: false, write: [join(home, ".ssh")], read: [join(home, ".ssh/config")] };
-
-		expect(resolvePolicy(settings, access).paths).toEqual([
-			{ path: cwd, mode: "write" },
-			{ path: join(cwd, ".pi"), mode: "read", locked: true },
-			{ path: "/scratch", mode: "write" },
-			{ path: join(home, ".ssh"), mode: "write" },
-			{ path: join(home, ".aws"), mode: "deny" },
+		const { effective } = resolve({ ...NO_GRANTS, write: ["/work"] }, policy);
+		expect(effective.permissions).toEqual([
+			{ path: "/work", mode: "write" },
+			{ path: "/work/private", mode: "deny" },
 		]);
+		expect(() => resolve({ ...NO_GRANTS, read: ["/work/private/secret"] }, policy)).toThrow(/locked/);
 	});
 
-	it("opens a hidden path the access names", () => {
-		const policy = resolvePolicy(settings, { network: false, write: [], read: [join(home, ".ssh")] });
-
-		expect(policy.paths).toEqual([
-			{ path: cwd, mode: "write" },
-			{ path: join(cwd, ".pi"), mode: "read", locked: true },
-			{ path: "/scratch", mode: "write" },
-			{ path: join(home, ".ssh"), mode: "read" },
-			{ path: join(home, ".aws"), mode: "deny" },
-		]);
-	});
-
-	it("leaves a hidden path hidden when the access names a folder above it", () => {
-		const policy = resolvePolicy(settings, { network: false, write: [home], read: [] });
-
-		expect(policy.paths).toEqual([...settings.paths, { path: home, mode: "write" }]);
-	});
-
-	it("opens only the granted path inside a hidden one", () => {
-		const access = {
-			network: false,
-			write: [join(home, ".ssh/known_hosts")],
-			read: [join(home, ".ssh/config")],
+	it("caps a writable child beneath a locked read and an intervening deny", () => {
+		const policy: Policy = {
+			...empty,
+			paths: [
+				{ path: "/work/private/shared", mode: "write" },
+				{ path: "/work", mode: "read", locked: true },
+				{ path: "/work/private", mode: "deny" },
+			],
 		};
-
-		expect(resolvePolicy(settings, access).paths).toEqual([
-			...settings.paths,
-			{ path: join(home, ".ssh/known_hosts"), mode: "write" },
-			{ path: join(home, ".ssh/config"), mode: "read" },
-		]);
+		const { effective } = resolve(NO_GRANTS, policy);
+		expect(modeAt(effective.permissions, "/work/private")).toBe("deny");
+		expect(modeAt(effective.permissions, "/work/private/shared")).toBe("read");
+		expect(() => resolve({ ...NO_GRANTS, write: ["/work/private/shared"] }, policy)).toThrow(/locked/);
 	});
 
-	it("pins a path to the place its links lead, and notices when a link at the path or above it is new or moved", () => {
-		mkdirSync(join(root, "real-cache"));
-		mkdirSync(join(root, "other-cache"));
-		symlinkSync(join(root, "real-cache"), join(home, ".cache"));
-		const cache = pinPath("~/.cache/new", { cwd, home });
-		const vendor = pinPath("vendor", { cwd, home });
-
-		expect(cache).toEqual({ spelled: join(home, ".cache/new"), path: join(root, "real-cache/new") });
-		expect(vendor).toEqual({ spelled: join(cwd, "vendor"), path: join(cwd, "vendor") });
-		expect(redirected([cache, vendor])).toBeUndefined();
-
-		symlinkSync(join(home, ".ssh"), join(cwd, "vendor"));
-		expect(redirected([cache, vendor])).toEqual({ path: join(cwd, "vendor"), to: join(home, ".ssh") });
-
-		rmSync(join(home, ".cache"));
-		symlinkSync(join(root, "other-cache"), join(home, ".cache"));
-		expect(redirected([cache])).toEqual({ path: join(home, ".cache/new"), to: join(root, "other-cache/new") });
-	});
-
-	it("finds a link on the way to a path that sits where this user could replace it", () => {
-		mkdirSync(join(root, "real/store"), { recursive: true });
-		symlinkSync("../real/store", join(home, "relative"));
-		symlinkSync(join(home, "missing-target"), join(home, "dangling"));
-		symlinkSync("loop-b", join(home, "loop-a"));
-		symlinkSync("loop-a", join(home, "loop-b"));
-
-		expect(replaceableLink(join(cwd, "plain/missing"))).toBeUndefined();
-		expect(replaceableLink(join(home, "relative/new"))).toBe(join(home, "relative"));
-		expect(replaceableLink(join(home, "dangling"))).toBe(join(home, "dangling"));
-		expect(replaceableLink(join(home, "loop-a/x"))).toBe(join(home, "loop-a"));
-	});
-
-	const systemLink = ["/tmp", "/bin", "/lib"].find((path) =>
-		lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink(),
-	);
-	it.runIf(systemLink !== undefined && process.getuid?.() !== 0)(
-		"passes over a link in a folder this user neither owns nor can write",
-		() => {
-			expect(replaceableLink(join(systemLink!, "sandbox-policy-test-missing"))).toBeUndefined();
-		},
-	);
-
-	it.runIf(process.platform === "darwin" && process.getuid?.() !== 0)(
-		"goes on past such a link, and finds a replaceable one in the place it leads to",
-		() => {
-			symlinkSync(join(home, ".ssh"), join(home, "linked"));
-
-			expect(replaceableLink(join(root.replace(/^\/private/, ""), "home/linked"))).toBe(join(home, "linked"));
-		},
-	);
-
-	it("makes a write rule inside a protected path read-only, so it can open a hidden one and no more", () => {
-		const hidden = {
-			...settings,
-			paths: [...settings.paths, { path: join(cwd, ".pi/hidden"), mode: "deny" as const }],
+	it("does not let a grant erase a restriction that was redundant before the grant", () => {
+		const policy: Policy = {
+			...empty,
+			paths: [
+				{ path: "/work", mode: "read" },
+				{ path: "/work/frozen", mode: "read" },
+			],
 		};
-
-		expect(
-			resolvePolicy(hidden, { network: false, write: [join(cwd, ".pi/hidden/settings.json")], read: [] }).paths.at(-1),
-		).toEqual({ path: join(cwd, ".pi/hidden/settings.json"), mode: "read" });
-	});
-
-	it.each(["checkout", "linked worktree"])("leaves Git permissions to the caller in a %s", (kind) => {
-		const git = join(cwd, ".git");
-		if (kind === "checkout") mkdirSync(git);
-		else {
-			const shared = join(home, "main/.git");
-			const record = join(shared, "worktrees/project");
-			mkdirSync(record, { recursive: true });
-			mkdirSync(join(shared, "objects"));
-			writeFileSync(join(shared, "HEAD"), "ref: refs/heads/main\n");
-			writeFileSync(join(record, "gitdir"), git);
-			writeFileSync(git, `gitdir: ${record}\n`);
-		}
-		expect(resolvePolicy({ network: false, paths: [] }, "sandbox")).toEqual({
-			network: false,
-			paths: [],
-			readOnly: [],
-		});
-		expect(resolvePolicy({ network: false, paths: [{ path: cwd, mode: "write" }] }, "sandbox")).toEqual({
-			network: false,
-			paths: [{ path: cwd, mode: "write" }],
-			readOnly: [],
-		});
+		const { effective } = resolve({ ...NO_GRANTS, write: ["/work"] }, policy);
+		expect(modeAt(effective.permissions, "/work/frozen")).toBe("read");
 	});
 });

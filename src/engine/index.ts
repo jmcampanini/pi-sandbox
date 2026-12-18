@@ -1,21 +1,20 @@
-export { type Access, covers, intersectAccess, describeAccess, type SpecificAccess } from "./access.ts";
-export { type Engine, findEngine, inShell, type Launch } from "./engine.ts";
-export { blockHint } from "./hint.ts";
-export { takesInProc } from "./linux/bubblewrap.ts";
+export { createEngine, type Engine } from "./engine.ts";
 export {
-	absolutePath,
-	isInside,
-	isProtected,
-	modeAt,
-	lockedMode,
+	type Edit,
+	type ExecutionOptions,
+	type ExecutionResult,
+	type Failure,
+	type Limitation,
+	type Operation,
+	type Preparation,
+} from "./operations.ts";
+export {
+	type Grant,
 	type PathMode,
 	type PathRule,
-	type PinnedPath,
-	pinPath,
-	type Place,
 	type Policy,
-	redirected,
-	replaceableLink,
-	resolvePolicy,
+	NO_GRANTS,
+	hasGrant,
+	isInside,
+	matchesFileGrant,
 } from "./policy.ts";
-export { RunStopped } from "./run.ts";
