@@ -20,10 +20,9 @@ const hasEnded = async (pid: number): Promise<boolean> => {
 	for (let tries = 0; tries < 100 && isRunning(pid); tries++) await wait(20);
 	return !isRunning(pid);
 };
-/** A script whose first line of output is the process ID of a background job that would outlive the test. */
 const withJob = (job: string, then: string): string => `${job} & echo $!; ${then}`;
 function jobOf(output: string): number {
-	const pid = Number(output.split("\n")[0]);
+	const pid = Number(/^\d+$/m.exec(output)?.[0]);
 	if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("Missing background process ID");
 	return pid;
 }
