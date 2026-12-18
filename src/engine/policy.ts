@@ -42,12 +42,32 @@ export function shallowFirst<T extends { path: string }>(entries: readonly T[]):
 	return entries.toSorted((a, b) => a.path.length - b.path.length || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
-export function modeAt(permissions: readonly Permission[], path: string): PathMode {
+function closestRule(permissions: readonly Permission[], path: string): Permission | undefined {
 	let closest: Permission | undefined;
 	for (const rule of permissions) {
 		if ((!closest || rule.path.length > closest.path.length) && isInside(path, rule.path)) closest = rule;
 	}
-	return closest?.mode ?? "read";
+	return closest;
+}
+
+export function modeAt(permissions: readonly Permission[], path: string): PathMode {
+	return closestRule(permissions, path)?.mode ?? "read";
+}
+
+/** A private mount replaces the host tree. Only an explicit bind inside it exposes a host descendant. */
+export function hostModeAt(
+	permissions: readonly Permission[],
+	path: string,
+	privateMounts: readonly string[],
+): PathMode | undefined {
+	const rule = closestRule(permissions, path);
+	const root = privateMounts.find((mount) => isInside(path, mount));
+	if (
+		root &&
+		(!rule || rule.path.length < root.length || (rule.path === root && path !== root && rule.mode !== "deny"))
+	)
+		return undefined;
+	return rule?.mode;
 }
 
 export function checkAbsolute(path: string, code: "invalid_policy" | "invalid_grant" | "invalid_operation"): void {
@@ -144,7 +164,7 @@ export function matchesFileGrant(grant: Grant, kind: "read" | "write" | "edit", 
 	);
 }
 
-export function applyGrant(policy: Policy, base: EffectivePolicy, grant: Grant) {
+export function applyGrant(policy: Policy, base: EffectivePolicy, grant: Grant, privateMounts: readonly string[] = []) {
 	const rules = new Map(base.permissions.map((permission) => [permission.path, permission]));
 	const additional = {
 		network: grant.network && !policy.network,
@@ -157,15 +177,16 @@ export function applyGrant(policy: Policy, base: EffectivePolicy, grant: Grant) 
 			if (REACH[mode] > REACH[ceiling(policy.paths, path)]) {
 				throw new RefusalError({ code: "locked", path, message: `${path} is locked in the sandbox.` });
 			}
-			if (REACH[modeAt([...rules.values()], path)] >= REACH[mode]) continue;
+			const existing = hostModeAt([...rules.values()], path, privateMounts);
+			const fallback = privateMounts.some((root) => path !== root && isInside(path, root)) ? "deny" : "read";
+			if (REACH[existing ?? fallback] >= REACH[mode]) continue;
 			additional[mode].push(path);
 			rules.set(path, { path, mode });
 		}
 	}
 	const permissions: Permission[] = [];
 	for (const rule of shallowFirst([...rules.values()])) {
-		if (permissions.some((other) => isInside(rule.path, other.path)) && modeAt(permissions, rule.path) === rule.mode)
-			continue;
+		if (hostModeAt(permissions, rule.path, privateMounts) === rule.mode) continue;
 		permissions.push(rule);
 	}
 	const effective: EffectivePolicy = {

@@ -180,6 +180,17 @@ describe.skipIf(noSandbox)("a launch", () => {
 		expect(hidden.exitCode).not.toBe(0);
 	});
 
+	it.runIf(process.platform === "darwin")("can use the system resolver with only IP networking", async () => {
+		const result = await sandboxed(
+			node(`
+			const socket = require("node:net").connect("/private/var/run/mDNSResponder", () => socket.destroy());
+			require("node:dns").lookup("localhost", (error) => { if (error) throw error; });
+		`),
+			policy({ network: true }),
+		);
+		expect(result).toEqual({ exitCode: 0, output: "" });
+	});
+
 	it.each([
 		{ network: false, unixSockets: false },
 		{ network: true, unixSockets: false },

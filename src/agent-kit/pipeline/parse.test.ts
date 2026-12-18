@@ -47,6 +47,25 @@ async function changed(path: string, value: unknown): Promise<unknown> {
 }
 
 describe("parseReview", () => {
+	it("stores the edits presented for review independently of the harness's objects and extra fields", async () => {
+		const edit = { oldText: "before", newText: "after", line: 3 };
+		const action = { kind: "edit" as const, path: "/repo/notes", edits: [edit], callId: "42" };
+		const pending = await review({ action, access: NO_GRANTS }, [human()], CONTEXT);
+		edit.newText = "changed";
+		action.path = "/repo/other";
+		const saved = parseReview(JSON.parse(JSON.stringify(pending)));
+		expect(saved.request.action).toEqual({
+			kind: "edit",
+			path: "/repo/notes",
+			edits: [{ oldText: "before", newText: "after" }],
+		});
+	});
+
+	it("rejects an exclusive write before recording an ordinary overwrite", async () => {
+		const action = { kind: "write" as const, path: "/repo/notes", content: "new", exclusive: true };
+		await expect(review({ action, access: NO_GRANTS }, [sandbox()], CONTEXT)).rejects.toThrow("Exclusive");
+	});
+
 	it("reads back every status a review reaches, with every kind of action", async () => {
 		const pending = await waiting();
 		const reviews: Review[] = [

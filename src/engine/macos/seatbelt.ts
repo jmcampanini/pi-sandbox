@@ -1,5 +1,7 @@
 import { dirname } from "node:path";
-import { type EffectivePolicy, shallowFirst } from "../policy.ts";
+import { type EffectivePolicy, modeAt, shallowFirst } from "../policy.ts";
+
+const RESOLVER = "/private/var/run/mDNSResponder";
 
 /**
  * The Mach services every sandboxed command may look up: user and group names, group membership, file watching,
@@ -45,6 +47,9 @@ export function seatbeltProfile(policy: EffectivePolicy, kept: readonly string[]
 		"(allow signal (target same-sandbox))",
 		"(deny network*)",
 		...(policy.network ? ["(allow network* (local ip) (remote ip))"] : []),
+		...(policy.network && !policy.unixSockets && modeAt(rules, RESOLVER) !== "deny"
+			? [`(allow network-outbound (remote unix-socket (path-literal "${RESOLVER}")))`]
+			: []),
 		...(policy.unixSockets
 			? [
 					"(allow system-socket (socket-domain AF_UNIX))",

@@ -124,6 +124,38 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		expect(partial.equals(result.stderr)).toBe(true);
 	});
 
+	it("rejects nonregular inputs before starting a file read", async () => {
+		const op = { kind: "read", path: "/dev/null" } as const;
+		const failure = { status: "failed", reason: { code: "invalid_operation", path: op.path } };
+		expect(await engine.checkAccess(policy, op, NO_GRANTS)).toMatchObject(failure);
+		expect(await engine.execute(policy, op, NO_GRANTS)).toMatchObject(failure);
+	});
+
+	it.runIf(process.platform === "linux" && existsSync("/dev/shm"))(
+		"requires a grant to read a host file beneath the private dev mount",
+		async () => {
+			const dir = mkdtempSync("/dev/shm/sandbox-");
+			try {
+				const path = join(dir, "note");
+				writeFileSync(path, "visible");
+				const op = { kind: "run", cwd: project, argv: ["/bin/cat", path] } as const;
+				const grant = { ...NO_GRANTS, read: [path] };
+				expect(await engine.checkAccess(policy, op, grant)).toEqual({ status: "needs-grant", grant });
+				expect(await engine.execute(policy, op, grant)).toMatchObject({
+					status: "completed",
+					exitCode: 0,
+					stdout: Buffer.from("visible"),
+				});
+				expect(await engine.execute(policy, { kind: "read", path }, NO_GRANTS)).toMatchObject({
+					status: "refused",
+					reason: { code: "invalid_grant" },
+				});
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("returns the entire file when streaming a large read", async () => {
 		const path = join(project, "large");
 		const content = Buffer.alloc(1_048_577, 0xff);

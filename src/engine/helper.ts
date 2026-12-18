@@ -18,7 +18,13 @@ const input = () =>
 		process.stdin.on("data", (part) => parts.push(part)).on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
 	});
 const applyEdits = ${applyEdits.toString()};
+const regularFile = (descriptor) => {
+	const stats = fs.fstatSync(descriptor);
+	if (!stats.isFile()) throw Object.assign(new Error(path + " is not a regular file."), { code: "invalid_operation" });
+	return stats;
+};
 const editFile = (descriptor, edits) => {
+	regularFile(descriptor);
 	const original = fs.readFileSync(descriptor);
 	let text;
 	try {
@@ -64,9 +70,9 @@ const run = async () => {
 			fs.closeSync(descriptor);
 		}
 	} else {
-		const descriptor = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-		const stats = fs.fstatSync(descriptor);
-		const end = stats.isFile() && stats.size > 0 ? { end: stats.size - 1 } : {};
+		const descriptor = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		const stats = regularFile(descriptor);
+		const end = stats.size > 0 ? { end: stats.size - 1 } : {};
 		await new Promise((resolve, reject) => {
 			fs.createReadStream(null, { fd: descriptor, ...end }).on("error", reject).on("end", resolve).pipe(process.stdout);
 		});
@@ -97,7 +103,7 @@ export function failure(said: string, path: string): Failure {
 					return { code, message, path, editIndex, conflictingIndex };
 				}
 			}
-			if (code === "invalid_edit") return { code, message, path };
+			if (code === "invalid_edit" || code === "invalid_operation") return { code, message, path };
 			if (typeof code === "string") {
 				return { code: code === "ENOENT" ? "missing_path" : "filesystem", causeCode: code, message, path };
 			}

@@ -49,6 +49,19 @@ async function completed(running: Promise<ExecutionResult>) {
 const text = (bytes: Uint8Array) => Buffer.from(bytes).toString();
 
 describe.skipIf(!engine)("execution", () => {
+	it.each([{ content: [] }, { content: undefined }])(
+		"rejects nontext writes before conversion or execution (%j)",
+		async ({ content }) => {
+			const path = join(cwd, "invalid-write");
+			writeFileSync(path, "keep");
+			const action: unknown = { kind: "write", path, content };
+			const failure = { status: "failed", reason: { code: "invalid_operation", path } };
+			expect(await checkAccess(base, action as Action)).toMatchObject(failure);
+			expect(await execute(base, approved(action as Action, NO_GRANTS))).toMatchObject(failure);
+			expect(readFileSync(path, "utf8")).toBe("keep");
+		},
+	);
+
 	it("checks exact file access and translates commands and text writes for a reused engine", async () => {
 		if (!engine) throw new Error("A real sandbox is required.");
 		const action = { kind: "write" as const, path: join(root, "one"), content: "café" };

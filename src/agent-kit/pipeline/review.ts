@@ -113,13 +113,17 @@ export function stage<Context = ReviewContext>(
 export const PIPELINE = "pipeline";
 
 /** Runs the stages in order until one decides or asks. A review no stage decides is denied. */
-export function review<Context extends ReviewContext>(
+export async function review<Context extends ReviewContext>(
 	request: ReviewRequest,
 	stages: readonly Stage<Context>[],
 	context: Context,
 ): Promise<Review> {
 	const { action, access, reason } = request;
-	const recorded = { action, access: stored(access), ...(reason === undefined ? {} : { reason }) };
+	const recorded = {
+		action: storedAction(action),
+		access: stored(access),
+		...(reason === undefined ? {} : { reason }),
+	};
 	return runFrom(recorded, [], stages, context, 0, undefined);
 }
 
@@ -137,6 +141,21 @@ export async function resume<Context extends ReviewContext>(
 	const asked = stages.findIndex((stage) => stage.id === waiting.stage);
 	if (asked === -1) throw new Error(`Cannot resume review because stage ${waiting.stage} is missing.`);
 	return runFrom(waiting.request, waiting.steps, stages, context, asked, answer);
+}
+
+function storedAction(action: Action): Action {
+	const { kind } = action;
+	switch (kind) {
+		case "run":
+			return { kind, cwd: action.cwd, command: action.command };
+		case "read":
+			return { kind, path: action.path };
+		case "write":
+			if ("exclusive" in action) throw new Error("Exclusive creation is no longer supported. Submit a new review.");
+			return { kind, path: action.path, content: action.content };
+		case "edit":
+			return { kind, path: action.path, edits: action.edits.map(({ oldText, newText }) => ({ oldText, newText })) };
+	}
 }
 
 function stored({ network, unixSockets, read, write }: Grant): StoredGrant {

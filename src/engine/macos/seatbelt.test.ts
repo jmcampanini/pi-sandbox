@@ -61,6 +61,7 @@ describe("seatbeltProfile", () => {
 		expect(profile.split("\n")).toEqual([
 			...head(`${SERVICES} ${NETWORK_SERVICES}`),
 			...IP_NETWORK,
+			'(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
 			...FILES,
 			'(allow file-read* (subpath "/repo"))',
 			'(allow file-write* (subpath "/repo"))',
@@ -73,6 +74,14 @@ describe("seatbeltProfile", () => {
 			'(deny file-write* (subpath "/repo/tools/node"))',
 			'(deny file-write-unlink (literal "/Users/me") (literal "/Users") (literal "/Users/me/.ssh") (literal "/repo/tools") (literal "/repo"))',
 		]);
+	});
+
+	it("keeps an explicitly hidden resolver closed even with IP networking", () => {
+		const profile = seatbeltProfile(
+			{ ...CLOSED, network: true, permissions: [{ path: "/private/var/run", mode: "deny" }] },
+			[],
+		);
+		expect(profile).not.toContain("mDNSResponder");
 	});
 
 	it.each([true, false])("allows connections to visible Unix sockets, with network access %s", (network) => {

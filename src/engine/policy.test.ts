@@ -16,6 +16,19 @@ const empty: Policy = { network: false, unixSockets: false, paths: [] };
 const resolve = (grant: Grant, policy = base) => applyGrant(policy, compilePolicy(policy), grant);
 
 describe("permission compilation", () => {
+	it("retains explicit restrictions when private mounts replace a hidden root", () => {
+		const policy: Policy = {
+			...empty,
+			paths: [
+				{ path: "/", mode: "deny" },
+				{ path: "/dev", mode: "deny", locked: true },
+				{ path: "/proc/sys", mode: "deny", locked: true },
+			],
+		};
+		const base = compilePolicy(policy);
+		expect(applyGrant(policy, base, NO_GRANTS, ["/dev", "/proc"]).effective).toEqual(base);
+	});
+
 	it("rejects duplicate declarations instead of losing a lock", () => {
 		const paths = [
 			{ path: "/work", mode: "deny", locked: true },

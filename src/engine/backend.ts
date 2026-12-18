@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { chooseProcMount, type PathKind, planBubblewrap, type ProcMount } from "./linux/bubblewrap.ts";
+import { chooseProcMount, type PathKind, planBubblewrap, privateMounts, type ProcMount } from "./linux/bubblewrap.ts";
 import { seccompFilter } from "./linux/seccomp.ts";
 import { seatbeltProfile } from "./macos/seatbelt.ts";
 import type { EffectivePolicy } from "./policy.ts";
@@ -30,6 +30,7 @@ export interface Launch {
 export type Backend = {
 	/** On Linux, where the sandbox's /proc comes from. */
 	proc?: ProcMount;
+	privateMounts?: readonly string[];
 	/**
 	 * How to run the program `argv` inside a sandbox with the reach `policy` describes. It starts nothing, and it
 	 * throws when this machine's sandbox cannot hold the policy or one of its own programs has changed.
@@ -95,6 +96,7 @@ function discoverBubblewrap(): Backend {
 
 	return {
 		proc,
+		privateMounts: privateMounts(proc),
 		launch: (argv, policy) => {
 			checkUnchanged();
 			return {

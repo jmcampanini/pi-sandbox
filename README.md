@@ -53,7 +53,7 @@ if (check.status === "within-policy") {
 `execute` checks the current policy and paths again. A grant supplies extra access for that call. It contains `network`, `unixSockets`, `read` and `write`. A file grant names exactly the target. To create a file, the engine gives its sandboxed helper access to the existing parent directory. The helper performs only the requested operation.
 
 - `run` takes an argument vector and working directory. Commands inherit the host environment unless you supply `env`. Pass a minimal environment to keep secrets out. Use an explicit executable path for a preflight availability check. Bare names resolve inside the sandbox using `PATH`. A nonzero exit, including a failed name lookup, still returns `completed`.
-- `read` returns the complete file as bytes in `stdout`.
+- `read` and `edit` require regular files. A read returns the complete file as bytes in `stdout`.
 - `write` takes `Uint8Array` content and creates or overwrites one file.
 - `edit` takes `{ oldText, newText }` replacements. Each must match exactly once in the original UTF-8 text without overlapping another edit. The helper preserves the byte order mark and line endings. A failed match leaves the file unchanged. Diagnostics include the path and zero-based `editIndex`, plus `occurrences` for ambiguity or `conflictingIndex` for overlap. Concurrent edits are best effort.
 
@@ -64,10 +64,10 @@ For commands, `onOutput` and `onErrorOutput` receive live chunks. With or withou
 
 ## Platform limits
 
-- `network` enables IP networking, including reachable private networks and host services. `unixSockets` independently allows connections to visible Unix sockets, including on read-only mounts. Services behind them can act with their own authority. Enabling both on Linux also exposes host abstract sockets. Neither option filters destinations.
+- `network` enables IP networking, including reachable private networks and host services. `unixSockets` independently allows connections to visible Unix sockets, including on read-only mounts. Services behind them can act with their own authority. Enabling both on Linux also exposes host abstract sockets. On macOS, IP networking also permits the system DNS resolver socket unless the policy hides it. Neither option filters destinations.
 - Linux uses a PID namespace and normally mounts a private `/proc`. If the kernel specifically refuses that mount, the engine can inherit the host's `/proc` read-only. In that case and on macOS, `engine.limitations` includes `host_process_visibility`.
 - The runner stops the process group when the foreground program exits. On macOS a detached descendant can outlive the call and retain access. The engine reports `best_effort_descendant_cleanup` there.
-- Linux uses a private `/dev`. The macOS profile permits device writes by default. On Linux, mounts that hold protected paths in place can also prevent renames across mount boundaries.
+- Linux uses a private `/dev`. A host file beneath it needs an explicit path rule or grant. The macOS profile permits device writes by default. On Linux, mounts that hold protected paths in place can also prevent renames across mount boundaries.
 
 
 ## Agent Kit

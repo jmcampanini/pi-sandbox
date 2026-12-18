@@ -62,6 +62,9 @@ function checkPath(path: string, role: "policy" | "grant" | "file" | "directory"
 		if (role === "directory" && !statSync(path).isDirectory()) {
 			throw new OperationError({ code: "invalid_operation", path, message: `${path} is not a directory.` });
 		}
+		if (role === "file" && !statSync(path).isFile()) {
+			throw new OperationError({ code: "invalid_operation", path, message: `${path} is not a regular file.` });
+		}
 		return path;
 	} catch (error) {
 		if (error instanceof RefusalError || error instanceof OperationError) throw error;
@@ -163,7 +166,7 @@ function plan(backend: Backend, policy: Policy, operation: Operation, requested:
 		grant = { ...NO_GRANTS, [operation.kind === "read" ? "read" : "write"]: [target] };
 	}
 
-	const { effective, additional } = applyGrant(policy, base, grant);
+	const { effective, additional } = applyGrant(policy, base, grant, backend.privateMounts);
 	if (hasGrant(additional)) backend.launch(argv, base);
 	const launch = backend.launch(argv, effective);
 	for (const path of grant.write) {

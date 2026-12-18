@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { type EffectivePolicy, type PathMode, isInside, modeAt, shallowFirst } from "../policy.ts";
+import { type EffectivePolicy, type PathMode, hostModeAt, isInside, modeAt, shallowFirst } from "../policy.ts";
 
 export type PathKind = "folder" | "file" | "missing";
 
@@ -18,10 +18,9 @@ export interface Host {
 }
 
 /** The sandbox's own /dev and /proc, which the host's must never take the place of. */
-const OWN_MOUNTS = [
-	{ flag: "--dev", path: "/dev" },
-	{ flag: "--proc", path: "/proc" },
-];
+export function privateMounts(proc: ProcMount): string[] {
+	return proc === "own" ? ["/dev", "/proc"] : ["/dev"];
+}
 
 /** How Bubblewrap reports that the kernel refused a fresh /proc. Releases before 0.12 name it /newroot/proc. */
 const FRESH_PROC_REFUSED = /^bwrap: Can't mount proc on (?:\/newroot)?\/proc: /m;
@@ -49,14 +48,13 @@ export function chooseProcMount(trial: (proc: ProcMount) => string | undefined):
  */
 export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 	const { permissions } = policy;
-	const ownMounts = host.proc === "own" ? OWN_MOUNTS : OWN_MOUNTS.filter((own) => own.path !== "/proc");
-	const isOwn = (path: string): boolean => ownMounts.some((own) => own.path === path);
+	const ownMounts = privateMounts(host.proc);
 	const mounts = new Map<string, PathMode>();
 
 	for (const { path, mode } of permissions) {
 		if (mode !== "deny") refuseHostProc(path, mode, host.proc);
 		// The sandbox's own /dev or /proc already stands in for a host one that may be read or written.
-		if (mode === "deny" || !isOwn(path)) mounts.set(path, mode);
+		if (mode === "deny" || !ownMounts.includes(path)) mounts.set(path, mode);
 	}
 	// A hidden program is left hidden, since binding it would bring its contents back.
 	for (const path of host.kept) if (modeAt(permissions, path) !== "deny") mounts.set(path, "read");
@@ -65,7 +63,8 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 	for (const [path, mount] of mounts) {
 		if (mount === "write") continue;
 		for (const above of foldersAbove(path)) {
-			if (!mounts.has(above) && !isOwn(above) && modeAt(permissions, above) === "write") mounts.set(above, "write");
+			if (ownMounts.includes(above)) break;
+			if (!mounts.has(above) && hostModeAt(permissions, above, ownMounts) === "write") mounts.set(above, "write");
 		}
 	}
 
@@ -82,7 +81,7 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 			return;
 		}
 		const isEntered =
-			ownMounts.some((own) => own.path !== path && isInside(own.path, path)) ||
+			ownMounts.some((own) => own !== path && isInside(own, path)) ||
 			[...mounts].some(([inner, mount]) => mount !== "deny" && inner !== path && isInside(inner, path));
 		args.push("--perms", isEntered ? "0111" : "0000", "--tmpfs", path);
 	};
@@ -90,7 +89,8 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 	for (const { path, mount } of shallowFirst([...mounts].map(([path, mount]) => ({ path, mount })))) {
 		if (mount === "deny") hide(path);
 		else args.push(mount === "write" ? "--bind" : "--ro-bind", path, path);
-		for (const own of ownMounts) if (own.path !== path && isInside(own.path, path)) args.push(own.flag, own.path);
+		for (const own of ownMounts)
+			if (own !== path && isInside(own, path)) args.push(own === "/dev" ? "--dev" : "--proc", own);
 	}
 	return args;
 }

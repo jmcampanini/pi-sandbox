@@ -243,13 +243,24 @@ describe("planBubblewrap", () => {
 			"/dev",
 			"--proc",
 			"/proc",
-			"--bind",
-			"/dev/shm",
-			"/dev/shm",
 			"--ro-bind",
 			"/dev/shm/frozen",
 			"/dev/shm/frozen",
 		]);
+	});
+
+	it("never binds a host ancestor to protect a path inside the private proc mount", () => {
+		const args = planBubblewrap(
+			{
+				...POLICY,
+				permissions: [
+					{ path: "/proc", mode: "write" },
+					{ path: "/proc/sys/kernel", mode: "deny" },
+				],
+			},
+			host({ "/proc/sys/kernel": "folder" }),
+		);
+		expect(args).toEqual([...BASE, "--perms", "0000", "--tmpfs", "/proc/sys/kernel"]);
 	});
 
 	it("gives a sandbox with everything hidden its own /dev and /proc back, and hides either one that is named", () => {
