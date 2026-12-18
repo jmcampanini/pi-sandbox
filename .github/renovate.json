@@ -48,6 +48,15 @@
       "automerge": true
     },
     {
+      "description": "Keep the remote Ubuntu runner pinned until a replacement reproduces the sandbox's inherited /proc behavior.",
+      "matchManagers": ["github-actions"],
+      "matchFileNames": [".github/workflows/check.yml"],
+      "matchDepTypes": ["github-runner"],
+      "matchDepNames": ["ubuntu"],
+      "matchCurrentValue": "22.04",
+      "enabled": false
+    },
+    {
       "matchManagers": ["mise"],
       "addLabels": ["mise"]
     },
@@ -58,9 +67,9 @@
       "automerge": true
     },
     {
-      "description": "jactionlint release tags start with v and the pin in mise.toml does not.",
+      "description": "arbitre release tags start with v and the pin in mise.toml does not.",
       "matchManagers": ["mise"],
-      "matchDepNames": ["jactionlint"],
+      "matchDepNames": ["arbitre"],
       "extractVersion": "^v(?<version>.+)$"
     }
   ]
