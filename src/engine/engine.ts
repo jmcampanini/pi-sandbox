@@ -15,6 +15,7 @@ import {
 } from "./operations.ts";
 import {
 	applyGrant,
+	ceiling,
 	checkAbsolute,
 	compilePolicy,
 	type EffectivePolicy,
@@ -85,7 +86,7 @@ function fileTarget(operation: Exclude<Operation, { kind: "run" }>, requested: G
 		throw new RefusalError({
 			code: "invalid_grant",
 			path,
-			message: `${path} needs more access than was approved. Require an exact file grant.`,
+			message: `The grant must contain only ${kind === "read" ? "read" : "write"} access to ${path}.`,
 		});
 	}
 	switch (kind) {
@@ -94,7 +95,7 @@ function fileTarget(operation: Exclude<Operation, { kind: "run" }>, requested: G
 				throw new OperationError({
 					code: "invalid_operation",
 					path,
-					message: "A write requires bytes and does not support exclusive creation.",
+					message: "exclusive" in operation ? "Exclusive creation is unsupported." : "A write requires bytes.",
 				});
 			}
 			return checkPath(path, "write");
@@ -176,8 +177,8 @@ function plan(backend: Backend, policy: Policy, operation: Operation, requested:
 	}
 	if (operation.kind === "run") {
 		if (modeAt(effective.permissions, operation.cwd) === "deny") {
-			throw new OperationError({
-				code: "invalid_operation",
+			throw new RefusalError({
+				code: ceiling(policy.paths, operation.cwd) === "deny" ? "locked" : "denied_path",
 				path: operation.cwd,
 				message: `The sandbox hides working directory ${operation.cwd}.`,
 			});

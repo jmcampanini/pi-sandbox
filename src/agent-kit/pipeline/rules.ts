@@ -1,6 +1,7 @@
 import { NO_GRANTS, type Grant, type PathRule } from "../../engine/index.ts";
 import { covers, intersectAccess } from "./access.ts";
 import { stage, type Stage, type StageOptions, type Outcome } from "./review.ts";
+import { checkCommandRules } from "./parse.ts";
 import { readCommandLine } from "./shell.ts";
 
 /** Matches any command that starts with `words`. */
@@ -54,6 +55,7 @@ function name(rule: Rule): string {
 
 /** Reads the path rules of the policy each call is reviewed under, so one stage serves every call. */
 export function rules(options: StageOptions & { rules: readonly Rule[] }): Stage {
+	checkCommandRules(options?.rules);
 	return stage("rules", options, ({ action, access }, _steps, { policy }) =>
 		action.kind === "run" ? reviewWithRules(options.rules, action.command, access, policy.paths) : { outcome: "pass" },
 	);

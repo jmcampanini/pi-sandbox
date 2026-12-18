@@ -48,6 +48,11 @@ function reviewer(
 }
 
 describe("the model stage", () => {
+	it("reports missing rules when the stage is built", () => {
+		const settings = { model: REVIEWER.model };
+		expect(() => model(settings as ModelSettings)).toThrow("Use []");
+	});
+
 	it("approves a command nobody escalated to run in the sandbox", async () => {
 		const { stage } = reviewer([JSON.stringify(ALLOW)]);
 

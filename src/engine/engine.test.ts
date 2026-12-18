@@ -66,6 +66,21 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		expect(existsSync(join(project, "started"))).toBe(false);
 	});
 
+	it.each([true, false])(
+		"refuses a hidden working directory until explicitly accessible (locked %s)",
+		async (locked) => {
+			const hidden: Policy = { ...policy, paths: [{ path: project, mode: "deny", locked }] };
+			const op = command("pwd");
+			const refusal = { status: "refused", reason: { code: locked ? "locked" : "denied_path", path: project } };
+			expect(await engine.checkAccess(hidden, op, NO_GRANTS)).toMatchObject(refusal);
+			expect(await engine.execute(hidden, op, NO_GRANTS)).toMatchObject(refusal);
+			const grant = { ...NO_GRANTS, read: [project] };
+			expect(await engine.checkAccess(hidden, op, grant)).toMatchObject(
+				locked ? refusal : { status: "needs-grant", grant },
+			);
+		},
+	);
+
 	it("distinguishes a command failure from refusal, preserving both streams", async () => {
 		const op = command(
 			`echo made > made.txt && cat "../outside/reader's notes.txt" && echo taken > ../outside/taken.txt`,

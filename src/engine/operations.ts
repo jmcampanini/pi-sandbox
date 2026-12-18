@@ -21,6 +21,7 @@ export type Refusal = Diagnostic & {
 		| "missing_policy_path"
 		| "unsupported_policy"
 		| "invalid_grant"
+		| "denied_path"
 		| "redirected_path"
 		| "locked";
 };

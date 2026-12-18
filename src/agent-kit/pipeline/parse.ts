@@ -1,4 +1,4 @@
-import type { Review } from "./review.ts";
+import type { Question, Review } from "./review.ts";
 
 type Check = (value: unknown, at: string) => void;
 
@@ -74,6 +74,23 @@ function json(value: unknown, at: string, parents: readonly unknown[] = []): voi
 
 const grant = object({ network: boolean, unixSockets: boolean, read: list(string), write: list(string) });
 
+const words: Check = (value, at) => {
+	list(string)(value, at);
+	if (Array.isArray(value) && !value.length) invalid(at, "must contain a command");
+};
+
+const commandRules = list(
+	oneOf("outcome", {
+		approve: object({ words, outcome: is("approve"), access: grant }),
+		deny: object({ words, outcome: is("deny") }, { reason: string }),
+		helper: object({ words, outcome: is("helper") }),
+	}),
+);
+
+export function checkCommandRules(value: unknown): void {
+	commandRules(value, "rules");
+}
+
 const action = oneOf("kind", {
 	run: object({ kind: is("run"), command: string, cwd: string }),
 	read: object({ kind: is("read"), path: string }),
@@ -103,6 +120,18 @@ const review = oneOf("status", {
 	waiting: object({ ...base, status: is("waiting"), stage: string, question }),
 });
 
+export function checkStageIds(ids: string[]): void {
+	if (ids.some((id) => !id.trim()) || new Set(ids).size !== ids.length)
+		throw new Error("Each stage needs a unique ID that is not blank so questions can be resumed.");
+}
+
+export function checkQuestion({ choices, note }: Question): void {
+	const ids = new Set(choices.map(({ id }) => id));
+	if (ids.size !== choices.length || choices.some(({ id }) => !id.trim()))
+		invalid("review.question.choices", "must have unique nonblank IDs");
+	if (note?.with?.some((id) => !ids.has(id))) invalid("review.question.note.with", "refers to an unknown choice");
+}
+
 /**
  * Reads a review back from storage. Throws unless the value is a whole review in the current shape, so a record
  * an older release stored, such as one with an exclusive write, has to be reviewed again. Storage is trusted:
@@ -110,5 +139,12 @@ const review = oneOf("status", {
  */
 export function parseReview(value: unknown): Review {
 	review(value, "review");
-	return value as Review;
+	const record = value as Review;
+	const stages = record.steps.map(({ stage }) => stage);
+	if (record.status === "waiting") {
+		stages.push(record.stage);
+		checkQuestion(record.question);
+	}
+	checkStageIds(stages);
+	return record;
 }

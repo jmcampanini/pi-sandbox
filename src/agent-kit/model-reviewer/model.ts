@@ -91,6 +91,9 @@ export async function reviewWithModel(
 }
 
 export function model(options: StageOptions & ModelSettings): Stage<ModelReviewContext> {
+	if (!Array.isArray(options.additionalRules) || options.additionalRules.some((rule) => typeof rule !== "string")) {
+		throw new Error("Provide additionalRules as an array of strings. Use [] for no additional rules.");
+	}
 	return stage("model", options, (request, steps, context) => reviewWithModel(options, context, request, steps));
 }
 

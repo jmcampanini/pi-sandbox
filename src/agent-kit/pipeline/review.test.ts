@@ -49,7 +49,13 @@ const fails = (): Reply => {
 	throw new Error("model timed out");
 };
 
-const QUESTION = { prompt: "Run this command?", choices: [{ id: "yes", label: "Yes" }] };
+const QUESTION = {
+	prompt: "Run this command?",
+	choices: [
+		{ id: "yes", label: "Yes" },
+		{ id: "no", label: "No" },
+	],
+};
 
 /** A stage that asks, then approves a yes, passes when nobody answered, and denies anything else. */
 const asker = (id: string, options: Partial<Stage> = {}) =>
@@ -83,6 +89,33 @@ async function waitingAt(stages: readonly Stage[]): Promise<Waiting> {
 }
 
 describe("review", () => {
+	it("never passes an unlisted or missing choice to the reviewer", async () => {
+		const human = asker("human");
+		const waiting = await waitingAt([human]);
+		for (const answer of [{ choice: "typo" }, {}, { text: "maybe" }]) {
+			await expect(resume(waiting, answer, [human], CONTEXT)).rejects.toThrow("choices offered");
+		}
+		expect(human.answers).toEqual([undefined]);
+	});
+
+	it("accepts text for questions without choices", async () => {
+		const text = stage("text", (answer) =>
+			answer === undefined ? { outcome: "ask", question: { prompt: "Why?", choices: [] } } : { outcome: "pass" },
+		);
+		const pending = await waitingAt([text]);
+		await expect(resume(pending, { choice: "approve" }, [text], CONTEXT)).rejects.toThrow("text answer");
+		await resume(pending, { text: "details" }, [text], CONTEXT);
+		expect(text.answers).toEqual([undefined, { text: "details" }]);
+	});
+
+	it("skips completed stages even when their order changes after a pause", async () => {
+		const first = stage("first", { outcome: "pass" });
+		const human = asker("human");
+		const pending = await waitingAt([first, human]);
+		await resume(pending, { unanswered: "nobody" }, [human, first], CONTEXT);
+		expect(first.saw).toHaveLength(1);
+	});
+
 	it("hands each stage what earlier stages did, in order", async () => {
 		const human = stage("human", { outcome: "deny", reason: "too risky" });
 

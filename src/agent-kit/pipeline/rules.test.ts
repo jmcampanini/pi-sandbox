@@ -126,6 +126,20 @@ it.each([
 	expect(reviewWithRules(rules, "npm install", access, [{ path: "/cache", mode, locked }])).toMatchObject({ outcome });
 });
 
+it("reports malformed command rules before reviewing any request", () => {
+	for (const config of [
+		undefined,
+		{},
+		{ rules: "x" },
+		{ rules: [{}] },
+		{ rules: [{ words: [], outcome: "approve" }] },
+		{ rules: [{ words: ["git"], outcome: "allow" }] },
+		{ rules: [{ words: ["git"], outcome: "approve" }] },
+	] as unknown[]) {
+		expect(() => rules(config as { rules: Rule[] })).toThrow(/rule/);
+	}
+});
+
 it("checks each call against the policy that call is reviewed under", async () => {
 	const access = { network: false, unixSockets: false, write: ["/cache"], read: [] };
 	const stage = rules({ rules: [{ words: ["npm", "install"], outcome: "approve", access }] });

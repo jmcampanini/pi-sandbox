@@ -1,4 +1,5 @@
 import { type Edit, type Grant, matchesFileGrant, type Policy } from "../../engine/index.ts";
+import { checkQuestion, checkStageIds } from "./parse.ts";
 
 export type { Edit };
 
@@ -138,8 +139,19 @@ export async function resume<Context extends ReviewContext>(
 	stages: readonly Stage<Context>[],
 	context: Context,
 ): Promise<Review> {
+	if (waiting.status !== "waiting") throw new Error("Only a waiting review can be resumed.");
 	const asked = stages.findIndex((stage) => stage.id === waiting.stage);
 	if (asked === -1) throw new Error(`Cannot resume review because stage ${waiting.stage} is missing.`);
+	const { choices } = waiting.question;
+	if ("unanswered" in answer) {
+		if (answer.unanswered !== "dismissed" && answer.unanswered !== "nobody")
+			throw new Error("An unanswered question must be dismissed or have nobody to ask.");
+	} else if (choices.length === 0) {
+		if (answer.choice !== undefined || typeof answer.text !== "string")
+			throw new Error("The waiting review requires a text answer.");
+	} else if (!choices.some(({ id }) => id === answer.choice)) {
+		throw new Error("Select one of the choices offered by the waiting review.");
+	}
 	return runFrom(waiting.request, waiting.steps, stages, context, asked, answer);
 }
 
@@ -170,8 +182,7 @@ async function runFrom<Context>(
 	first: number,
 	answer: Answer | undefined,
 ): Promise<Review> {
-	if (new Set(stages.map((stage) => stage.id)).size !== stages.length)
-		throw new Error("Each stage needs a unique ID so questions can be resumed.");
+	checkStageIds(stages.map(({ id }) => id));
 	const { action, access } = request;
 	if (action.kind !== "run" && !matchesFileGrant(access, action.kind, action.path))
 		throw new Error(
@@ -180,10 +191,11 @@ async function runFrom<Context>(
 	const steps = [...done];
 
 	for (const [index, stage] of stages.entries()) {
-		if (index < first) continue;
+		if (index < first || done.some((step) => step.stage === stage.id)) continue;
 		const given = index === first ? answer : undefined;
 		const { outcome: reply, failed } = await outcomeOf(stage, request, steps, context, given);
 		if (reply.outcome === "ask") {
+			checkQuestion(reply.question);
 			return { request, steps, status: "waiting", stage: stage.id, question: reply.question };
 		}
 

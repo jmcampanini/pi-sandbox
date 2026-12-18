@@ -52,10 +52,10 @@ if (check.status === "within-policy") {
 
 `execute` checks the current policy and paths again. A grant supplies extra access for that call. It contains `network`, `unixSockets`, `read` and `write`. A file grant names exactly the target. To create a file, the engine gives its sandboxed helper access to the existing parent directory. The helper performs only the requested operation.
 
-- `run` takes an argument vector and working directory. Commands inherit the host environment unless you supply `env`. Pass a minimal environment to keep secrets out. Use an explicit executable path for a preflight availability check. Bare names resolve inside the sandbox using `PATH`. A nonzero exit, including a failed name lookup, still returns `completed`.
-- `read` and `edit` require regular files. A read returns the complete file as bytes in `stdout`.
+- `run` takes an argument vector and working directory. A hidden working directory causes a `denied_path` refusal unless you explicitly request access. A lock that prevents access returns `locked`. Commands inherit the host environment unless you supply `env`. Pass a minimal environment to keep secrets out. Use an explicit executable path for a preflight availability check. Bare names resolve inside the sandbox using `PATH`. A nonzero exit, including a failed name lookup, still returns `completed`.
+- `read` and `edit` require regular files. A read sends chunks to `onOutput` when supplied and returns the complete file as bytes in `stdout`.
 - `write` takes `Uint8Array` content and creates or overwrites one file.
-- `edit` takes `{ oldText, newText }` replacements. Each must match exactly once in the original UTF-8 text without overlapping another edit. The helper preserves the byte order mark and line endings. A failed match leaves the file unchanged. Diagnostics include the path and zero-based `editIndex`, plus `occurrences` for ambiguity or `conflictingIndex` for overlap. Concurrent edits are best effort.
+- `edit` takes `{ oldText, newText }` replacements. Each must match exactly once in the original UTF-8 text without overlapping another edit. The helper preserves the byte order mark and line endings. A failed match leaves the file unchanged. Diagnostics include the path and zero-based `editIndex`, plus `occurrences` for ambiguity or `conflictingIndex` for overlap. Edits write in place. Concurrent writers can lose changes or corrupt the file. Serialize writes to the same file in the harness when that matters.
 
 Both APIs return the same execution result. A refusal or failure includes a typed `reason`. A completed command has an `exitCode`. A cancellation via `signal` or a deadline via `timeoutSeconds` returns `cancelled` or `timed-out` with partial output.
 
@@ -72,9 +72,9 @@ For commands, `onOutput` and `onErrorOutput` receive live chunks. With or withou
 
 ## Agent Kit
 
-The following examples use the engine, policy and working directory above. Agent Kit accepts a shell command for `run` and UTF-8 text for `write`. It also provides `pinPath` and `redirected` for configuration paths. The optional `blockHint` interprets command diagnostics and can be mistaken.
+The following examples use the engine, policy and working directory above. Agent Kit accepts a shell command for `run` and UTF-8 text for `write`. For configuration paths, save the result of `pinPath(path, { cwd, home })` and use `redirected([pin])` to detect a changed destination. The optional `blockHint(stderrText, policy)` interprets command diagnostics and can be mistaken.
 
-The harness chooses the stages and their order. Here, `sandbox()` approves requests without extra access. The remaining requests go to `human()`. The example workspace is read-only, so the write waits for a decision.
+The harness chooses the stages and their order. Call `checkAccess` first. The `sandbox()` stage trusts the declared grant and approves requests without extras. Execution independently checks the current policy. The remaining requests go to `human()`. When presenting a command question, show `record.request.action.cwd` alongside the command. The example workspace is read-only, so the write waits for a decision.
 
 ```ts
 import {
@@ -112,14 +112,29 @@ async function answerReview(saved: string, answer: Answer, currentPolicy: Policy
 }
 ```
 
-Pass the selected choice ID as `{ choice: "approve" }` or `{ choice: "deny", text: "..." }`. A dismissed question uses `{ unanswered: "dismissed" }`. Resume with the same stage IDs and current context. Completed stages do not run again. If a policy change should invalidate earlier decisions, start a fresh review. The harness must prevent duplicate execution.
+Pass the selected choice ID as `{ choice: "approve" }` or `{ choice: "deny", text: "..." }`. A dismissed question uses `{ unanswered: "dismissed" }`. If nobody can answer, use `{ unanswered: "nobody" }`. The human stage passes and records its reason in `steps`. A missing or unknown choice rejects the call. Custom questions with no choices take a text answer. Resume with the same unique, nonblank stage IDs and current context. Completed stages do not run again. If a policy change should invalidate earlier decisions, start a fresh review. The harness must prevent duplicate execution.
 
-Place `rules({ rules })` before `sandbox()` to enforce command denials even for routine requests. An approving rule can give a command more access than it requested. Stages that pass leave the decision to later stages. If no stage decides, the pipeline denies the request.
+Place command rules before `sandbox()` so matching denials apply even to routine requests. Rules match literal leading words. Wrappers, alternative spellings and dynamically constructed commands may evade a match. Rely on the engine's policy for enforcement. An approving rule can give a command more access than it requested. A helper can accompany an approved command but cannot approve a line on its own.
+
+```ts
+import { rules } from "@jmcampanini/pi-sandbox/agent-kit";
+
+const commands = rules({ rules: [
+  { words: ["git", "push"], outcome: "deny", reason: "Publish through CI." },
+  { words: ["git", "status"], outcome: "approve", access: NO_GRANTS },
+  { words: ["pwd"], outcome: "helper" },
+] });
+const status = { kind: "run", command: "git status", cwd } as const;
+const decision = await review({ action: status, access: NO_GRANTS }, [commands, sandbox()], { policy });
+console.log(decision.status);
+```
+
+Stages that pass leave the decision to later stages. If no stage decides, the pipeline denies the request.
 
 
 ## Optional model reviewer
 
-Import the model stage separately. Supply the model and the user's additional review rules when building the stage. The harness supplies fresh evidence and a connection on each review.
+Import the model stage separately. Supply the model and the user's additional review rules when building the stage. Use `additionalRules: []` when there are none. The harness supplies fresh evidence and a connection on each review. This example uses a scripted response so it runs offline.
 
 ```ts
 import { model, type ReviewerHost } from "@jmcampanini/pi-sandbox/agent-kit/model-reviewer";
@@ -129,13 +144,24 @@ const reviewer = model({
   additionalRules: ["Deny writes to generated files."],
 });
 
-function reviewWithHost(host: ReviewerHost) {
-  return review(request, [sandbox(), reviewer], { policy, host });
-}
+const host: ReviewerHost = {
+  evidence: () => [{ kind: "user", text: "Show me the report." }],
+  connect: () => async (prompt, signal) => {
+    signal.throwIfAborted();
+    console.log(prompt.userMessageParts.length);
+    return JSON.stringify({
+      outcome: "deny", risk_level: "low", user_authorization: "unknown",
+      rationale: "The user asked to view the report. Saving it requires approval.",
+    });
+  },
+  progress: console.log,
+};
+const assessment = await review(request, [sandbox(), reviewer], { policy, host });
+if (assessment.status === "denied") console.log(assessment.reason);
 ```
 
 - `host.evidence()` supplies events oldest first, excluding the pending call. Use `user` for the person's own prompts and `unverified-user` for injected messages. Tool calls have a tool name and one line of JSON input. Tool results include the tool name and output.
 - `host.connect(model)` returns an async function taking a prompt and abort signal. Send `prompt.system` as the system message and `prompt.userMessageParts` in order as a single user message. Return the model's text. The verdict needs `outcome`, `risk_level`, `user_authorization` and `rationale`.
-- Implement `host.progress(message)` for status updates and supply `host.cancelled` for cancellation. The stage rejects critical risk even if the model allows it. For a model denial, `denyingVerdict(record)` exposes the structured verdict.
+- Implement `host.progress(message)` for status updates and supply `host.cancelled` for cancellation. A cancelled reviewer counts as a stage failure. With default settings this yields a denial with `failed: true`. Check the harness's abort signal to distinguish cancellation from a service error. The stage rejects critical risk even if the model allows it. For a model denial, `denyingVerdict(record)` exposes the structured verdict.
 
 The reviewer policy adapts work from [OpenAI Codex](https://github.com/openai/codex). See the [Apache 2.0 license](src/agent-kit/model-reviewer/CODEX-LICENSE) and [notice](src/agent-kit/model-reviewer/CODEX-NOTICE).

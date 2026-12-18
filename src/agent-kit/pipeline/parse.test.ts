@@ -47,6 +47,21 @@ async function changed(path: string, value: unknown): Promise<unknown> {
 }
 
 describe("parseReview", () => {
+	it("rejects blank or repeated stage IDs and inconsistent saved choices", async () => {
+		for (const [path, value] of [
+			["stage", ""],
+			["stage", "broken"],
+			["steps.1.stage", "classifier"],
+			["question.choices.1.id", "approve"],
+			["question.choices.0.id", " "],
+			["question.choices", []],
+			["question.note.with", ["unknown"]],
+		] as const) {
+			const record = await changed(path, value);
+			expect(() => parseReview(record)).toThrow(/unique|unknown choice/);
+		}
+	});
+
 	it("stores the edits presented for review independently of the harness's objects and extra fields", async () => {
 		const edit = { oldText: "before", newText: "after", line: 3 };
 		const action = { kind: "edit" as const, path: "/repo/notes", edits: [edit], callId: "42" };

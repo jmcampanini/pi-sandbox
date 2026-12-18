@@ -81,7 +81,7 @@ export function checkAbsolute(path: string, code: "invalid_policy" | "invalid_gr
 
 const REACH = { deny: 0, read: 1, write: 2 };
 
-function ceiling(paths: readonly PathRule[], path: string): PathMode {
+export function ceiling(paths: readonly PathRule[], path: string): PathMode {
 	let cap: PathMode = "write";
 	for (const rule of paths) {
 		if (rule.locked && isInside(path, rule.path) && REACH[rule.mode] < REACH[cap]) cap = rule.mode;
