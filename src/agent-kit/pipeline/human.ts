@@ -92,14 +92,14 @@ function asked({ action, access }: ReviewRequest): string[] {
 	];
 	if (action.kind === "run" && extras.length > 1)
 		return ["Run this command with the sandbox plus all of this?", ...extras.map((extra) => `  ${extra}`)];
-	const subject = {
+	const what = {
 		read: "Read this file",
 		edit: "Edit this file",
 		write: "Create or overwrite this file",
 		run: "Run this command",
 	}[action.kind];
 	const scope = extras.length ? `the sandbox plus ${extras.join("; ")}` : "the default sandbox";
-	return [`${subject} with ${scope}?`];
+	return [`${what} with ${scope}?`];
 }
 
 function subject(request: ReviewRequest): string {

@@ -288,7 +288,6 @@ describe.skipIf(noSandbox)("a launch", () => {
 			);
 		const exitOnceBeating = "setInterval(() => beating() && process.exit(7), 10);";
 		const stay = "setInterval(() => {}, 1000);";
-		// Nothing on macOS finds a process that has left its group, so only Linux, where the job dies with its PID namespace, stops this one.
 		const stopsOtherGroups = process.platform === "linux";
 
 		it.each([

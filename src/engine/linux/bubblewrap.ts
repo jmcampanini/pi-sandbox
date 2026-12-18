@@ -21,7 +21,10 @@ export type ProcMount = "own" | "inherited";
 export interface Host {
 	proc: ProcMount;
 	kindOf: (path: string) => PathKind;
-	/** Programs the sandbox itself runs. They stay read-only and in place whatever the policy grants. */
+	/**
+	 * Programs the sandbox itself runs. They stay read-only and in place whatever the policy grants. A hidden one is
+	 * left hidden, since binding it would bring its contents back.
+	 */
 	kept: readonly string[];
 }
 
@@ -53,6 +56,13 @@ export function chooseProcMount(trial: (proc: ProcMount) => string | undefined):
  * The user namespace is asked for by name because a setuid Bubblewrap would otherwise leave it out, and it is what
  * keeps a command from reaching through a host process's entry in an inherited /proc.
  *
+ * The sandbox's own /dev or /proc stands in for a host one that may be read or written, so a rule that opens
+ * either one binds nothing.
+ *
+ * A folder that is a mount point cannot be renamed or removed, so every writable folder above a path that is not
+ * writable is mounted too. Without that, the path could be moved aside whole and another put where the host
+ * expects it.
+ *
  * A rule the sandbox cannot hold throws: one that would make the host's /proc writable, or would bring part of
  * the host's /proc into the sandbox's own.
  */
@@ -64,13 +74,9 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 
 	for (const { path, mode } of permissions) {
 		if (mode !== "deny") refuseHostProc(path, mode, host.proc);
-		// The sandbox's own /dev or /proc already stands in for a host one that may be read or written.
 		if (mode === "deny" || !ownMounts.includes(path)) mounts.set(path, mode);
 	}
-	// A hidden program is left hidden, since binding it would bring its contents back.
 	for (const path of host.kept) if (modeAt(permissions, path) !== "deny") mounts.set(path, "read");
-	// A folder that is a mount point cannot be renamed or removed. Without one on each writable folder above
-	// it, a path that is not writable could be moved aside whole and another put where the host expects it.
 	for (const [path, mount] of mounts) {
 		if (mount === "write") continue;
 		for (const above of foldersAbove(path)) {
