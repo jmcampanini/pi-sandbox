@@ -49,6 +49,13 @@ async function completed(running: Promise<ExecutionResult>) {
 const text = (bytes: Uint8Array) => Buffer.from(bytes).toString();
 
 describe.skipIf(!engine)("execution", () => {
+	it("returns an operational failure for unknown action kinds", async () => {
+		const action: unknown = { kind: "unknown" };
+		const failure = { status: "failed", reason: { code: "invalid_operation" } };
+		expect(await checkAccess(base, action as Action)).toMatchObject(failure);
+		expect(await execute(base, approved(action as Action, NO_GRANTS))).toMatchObject(failure);
+	});
+
 	it.each([{ content: [] }, { content: undefined }])(
 		"rejects nontext writes before conversion or execution (%j)",
 		async ({ content }) => {

@@ -58,10 +58,10 @@ export function modeAt(permissions: readonly Permission[], path: string): PathMo
 export function hostModeAt(
 	permissions: readonly Permission[],
 	path: string,
-	privateMounts: readonly string[],
+	privateMounts: readonly Permission[],
 ): PathMode | undefined {
 	const rule = closestRule(permissions, path);
-	const root = privateMounts.find((mount) => isInside(path, mount));
+	const root = closestRule(privateMounts, path)?.path;
 	if (
 		root &&
 		(!rule || rule.path.length < root.length || (rule.path === root && path !== root && rule.mode !== "deny"))
@@ -164,7 +164,12 @@ export function matchesFileGrant(grant: Grant, kind: "read" | "write" | "edit", 
 	);
 }
 
-export function applyGrant(policy: Policy, base: EffectivePolicy, grant: Grant, privateMounts: readonly string[] = []) {
+export function applyGrant(
+	policy: Policy,
+	base: EffectivePolicy,
+	grant: Grant,
+	privateMounts: readonly Permission[] = [],
+) {
 	const rules = new Map(base.permissions.map((permission) => [permission.path, permission]));
 	const additional = {
 		network: grant.network && !policy.network,
@@ -178,7 +183,8 @@ export function applyGrant(policy: Policy, base: EffectivePolicy, grant: Grant, 
 				throw new RefusalError({ code: "locked", path, message: `${path} is locked in the sandbox.` });
 			}
 			const existing = hostModeAt([...rules.values()], path, privateMounts);
-			const fallback = privateMounts.some((root) => path !== root && isInside(path, root)) ? "deny" : "read";
+			const mount = closestRule(privateMounts, path);
+			const fallback = mount && path !== mount.path ? mount.mode : "read";
 			if (REACH[existing ?? fallback] >= REACH[mode]) continue;
 			additional[mode].push(path);
 			rules.set(path, { path, mode });

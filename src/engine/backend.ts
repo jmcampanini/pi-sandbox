@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { chooseProcMount, type PathKind, planBubblewrap, privateMounts, type ProcMount } from "./linux/bubblewrap.ts";
 import { seccompFilter } from "./linux/seccomp.ts";
 import { seatbeltProfile } from "./macos/seatbelt.ts";
-import type { EffectivePolicy } from "./policy.ts";
+import type { EffectivePolicy, Permission } from "./policy.ts";
 
 /**
  * Where a system installs each launcher. A launcher is only ever taken from these, and only when nobody but root
@@ -30,7 +30,7 @@ export interface Launch {
 export type Backend = {
 	/** On Linux, where the sandbox's /proc comes from. */
 	proc?: ProcMount;
-	privateMounts?: readonly string[];
+	privateMounts?: readonly Permission[];
 	/**
 	 * How to run the program `argv` inside a sandbox with the reach `policy` describes. It starts nothing, and it
 	 * throws when this machine's sandbox cannot hold the policy or one of its own programs has changed.

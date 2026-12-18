@@ -26,7 +26,12 @@ describe("permission compilation", () => {
 			],
 		};
 		const base = compilePolicy(policy);
-		expect(applyGrant(policy, base, NO_GRANTS, ["/dev", "/proc"]).effective).toEqual(base);
+		expect(
+			applyGrant(policy, base, NO_GRANTS, [
+				{ path: "/dev", mode: "deny" },
+				{ path: "/proc", mode: "read" },
+			]).effective,
+		).toEqual(base);
 	});
 
 	it("rejects duplicate declarations instead of losing a lock", () => {

@@ -156,6 +156,17 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		},
 	);
 
+	it.runIf(process.platform === "linux")("reads the sandbox's proc files without mounting host entries", async () => {
+		const path = "/proc/version";
+		const op = { kind: "read", path } as const;
+		expect(await engine.checkAccess(policy, op, NO_GRANTS)).toEqual({ status: "within-policy" });
+		const result = await engine.execute(policy, op, NO_GRANTS);
+		if (result.status !== "completed") throw new Error(result.status);
+		expect(Buffer.from(result.stdout).toString()).toContain("Linux");
+		const grant = { ...NO_GRANTS, read: [path] };
+		expect(await engine.checkAccess(policy, command("cat /proc/version"), grant)).toEqual({ status: "within-policy" });
+	});
+
 	it("returns the entire file when streaming a large read", async () => {
 		const path = join(project, "large");
 		const content = Buffer.alloc(1_048_577, 0xff);

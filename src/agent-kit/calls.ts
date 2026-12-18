@@ -30,7 +30,7 @@ function getEngine(options: Options) {
 }
 
 function operationFor(action: Action, options: Options): Operation | Extract<ExecutionResult, { status: "failed" }> {
-	switch (action.kind) {
+	switch (action?.kind) {
 		case "run": {
 			const shell = options.shellPath ?? (existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh");
 			return { kind: "run", argv: [shell, "-c", action.command], cwd: action.cwd };
@@ -46,6 +46,8 @@ function operationFor(action: Action, options: Options): Operation | Extract<Exe
 		case "edit":
 		case "read":
 			return action;
+		default:
+			return { status: "failed", reason: { code: "invalid_operation", message: "Unknown action." } };
 	}
 }
 

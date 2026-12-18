@@ -1,5 +1,13 @@
 import { dirname } from "node:path";
-import { type EffectivePolicy, type PathMode, hostModeAt, isInside, modeAt, shallowFirst } from "../policy.ts";
+import {
+	type EffectivePolicy,
+	type PathMode,
+	type Permission,
+	hostModeAt,
+	isInside,
+	modeAt,
+	shallowFirst,
+} from "../policy.ts";
 
 export type PathKind = "folder" | "file" | "missing";
 
@@ -17,9 +25,11 @@ export interface Host {
 	kept: readonly string[];
 }
 
-/** The sandbox's own /dev and /proc, which the host's must never take the place of. */
-export function privateMounts(proc: ProcMount): string[] {
-	return proc === "own" ? ["/dev", "/proc"] : ["/dev"];
+/** Host devices require explicit grants. Reads in a private /proc use the sandbox's own files. */
+export function privateMounts(proc: ProcMount): Permission[] {
+	const mounts: Permission[] = [{ path: "/dev", mode: "deny" }];
+	if (proc === "own") mounts.push({ path: "/proc", mode: "read" });
+	return mounts;
 }
 
 /** How Bubblewrap reports that the kernel refused a fresh /proc. Releases before 0.12 name it /newroot/proc. */
@@ -48,7 +58,8 @@ export function chooseProcMount(trial: (proc: ProcMount) => string | undefined):
  */
 export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 	const { permissions } = policy;
-	const ownMounts = privateMounts(host.proc);
+	const defaults = privateMounts(host.proc);
+	const ownMounts = defaults.map(({ path }) => path);
 	const mounts = new Map<string, PathMode>();
 
 	for (const { path, mode } of permissions) {
@@ -64,7 +75,7 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 		if (mount === "write") continue;
 		for (const above of foldersAbove(path)) {
 			if (ownMounts.includes(above)) break;
-			if (!mounts.has(above) && hostModeAt(permissions, above, ownMounts) === "write") mounts.set(above, "write");
+			if (!mounts.has(above) && hostModeAt(permissions, above, defaults) === "write") mounts.set(above, "write");
 		}
 	}
 
