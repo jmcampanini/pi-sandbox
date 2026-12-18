@@ -116,7 +116,7 @@ Pass the selected choice ID as `{ choice: "approve" }` or `{ choice: "deny", tex
 
 Resume with the same ordered stages, unique nonblank IDs and current context. Execution of the pipeline continues at the waiting stage. Earlier stages are skipped, including any added before it. Start a new review when changing the pipeline or when a policy change should invalidate earlier decisions. The harness must prevent duplicate execution.
 
-A custom stage can ask for text with `choices: []`. Here the stage records a note and leaves the decision to the next reviewer. Pass `{ text: "..." }` to `resume` to answer. A custom approval or denial must include a string `reason`.
+A custom stage can ask for text with `choices: []`. Here the stage records a note and leaves the decision to the next reviewer. Pass `{ text: "..." }` to `resume` to answer. A custom approval or denial must include a string `reason`. Omit unused optional fields in rules and stage replies. Explicit `undefined` values fail validation. Enable `exactOptionalPropertyTypes` to catch these mistakes in TypeScript.
 
 ```ts
 import { stage } from "@jmcampanini/pi-sandbox/agent-kit";
