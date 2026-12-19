@@ -36,6 +36,9 @@ export function seatbeltProfile(policy: EffectivePolicy, kept: readonly string[]
 	const rules = shallowFirst(policy.permissions);
 	const fixed = [...rules.filter((rule) => rule.mode !== "write").map((rule) => rule.path), ...kept];
 	const held = [...new Set(fixed.flatMap(foldersAbove))];
+	const ancestors = new Set(rules.flatMap(({ path, mode }) => (mode === "deny" ? [] : foldersAbove(path))));
+	const hidden = [...ancestors].filter((path) => modeAt(rules, path) === "deny");
+	const literal = (path: string): string => `(literal ${quote(path)})`;
 
 	return [
 		"(version 1)",
@@ -66,10 +69,9 @@ export function seatbeltProfile(policy: EffectivePolicy, kept: readonly string[]
 				? [`(${mode === "deny" ? "deny" : "allow"} network-outbound (remote unix-socket ${subpath(path)}))`]
 				: []),
 		]),
+		...(hidden.length > 0 ? [`(allow file-read-metadata ${hidden.map(literal).join(" ")})`] : []),
 		...kept.map((path) => `(deny file-write* ${subpath(path)})`),
-		...(held.length > 0
-			? [`(deny file-write-unlink ${held.map((path) => `(literal ${quote(path)})`).join(" ")})`]
-			: []),
+		...(held.length > 0 ? [`(deny file-write-unlink ${held.map(literal).join(" ")})`] : []),
 	].join("\n");
 }
 

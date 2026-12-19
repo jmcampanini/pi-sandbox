@@ -48,7 +48,8 @@ async function changed(path: string, value: unknown): Promise<unknown> {
 
 describe("parseReview", () => {
 	it.each([
-		[{ outcome: "ask", question: { prompt: "Why?" } }, "review.question.choices"],
+		[{ outcome: "ask", question: { prompt: "Why?", choices: [] } }, "review.steps.outcome.outcome"],
+		[{ outcome: "request-approval", question: { prompt: "Why?" } }, "review.steps.outcome.question"],
 		[{ outcome: "deny" }, "review.steps.outcome.reason"],
 		[{ outcome: "approve", access: NO_GRANTS }, "review.steps.outcome.reason"],
 	] as const)("turns an invalid stage reply into a restorable failure (%j)", async (reply, field) => {
@@ -58,19 +59,31 @@ describe("parseReview", () => {
 		expect(parseReview(JSON.parse(JSON.stringify(result)))).toEqual(result);
 	});
 
-	it("rejects blank or repeated stage IDs and inconsistent saved choices", async () => {
+	it("rejects blank or repeated stage IDs", async () => {
 		for (const [path, value] of [
 			["stage", ""],
 			["stage", "broken"],
 			["steps.1.stage", "classifier"],
-			["question.choices.1.id", "approve"],
-			["question.choices.0.id", " "],
-			["question.choices", []],
-			["question.note.with", ["unknown"]],
 		] as const) {
 			const record = await changed(path, value);
-			expect(() => parseReview(record)).toThrow(/unique|unknown choice/);
+			expect(() => parseReview(record)).toThrow("unique");
 		}
+	});
+
+	it("keeps the request and the finished steps of a waiting review, and no question", async () => {
+		expect(parseReview(JSON.parse(JSON.stringify(await waiting())))).toEqual({
+			request: WRITE,
+			steps: [
+				{
+					stage: "classifier",
+					outcome: { outcome: "deny", reason: "looks risky", data: { risk: [1, null, { level: "high" }] } },
+					advisory: true,
+				},
+				{ stage: "broken", outcome: { outcome: "pass", reason: "timed out" }, failed: true },
+			],
+			status: "waiting",
+			stage: "human",
+		});
 	});
 
 	it("stores the edits presented for review independently of the harness's objects and extra fields", async () => {
@@ -172,8 +185,12 @@ describe("parseReview", () => {
 		],
 		["a number JSON cannot hold", "steps.0.outcome.data", [Number.NaN], "review.steps.0.outcome.data.0 must be JSON."],
 		["a missing stage", "stage", MISSING, "review.stage is missing."],
-		["a question with no choices", "question.choices", MISSING, "review.question.choices is missing."],
-		["a choice with no ID", "question.choices.0.id", MISSING, "review.question.choices.0.id is missing."],
+		[
+			"the question an older release stored",
+			"question",
+			{ prompt: "Run this command?", choices: [{ id: "approve", label: "Approve" }] },
+			"review.question is an unexpected field.",
+		],
 		["a field of another status", "access", { ...NO_GRANTS }, "review.access is an unexpected field."],
 	])("rejects %s", async (_what, path, value, problem) => {
 		const record = await changed(path, value);

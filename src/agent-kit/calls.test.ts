@@ -132,7 +132,7 @@ describe.skipIf(!engine)("execution", () => {
 		const stages = [sandbox(), human()];
 		const waiting = await review(request, stages, { policy: base });
 		const saved = parseReview(JSON.parse(JSON.stringify(waiting)));
-		if (saved.status !== "waiting") throw Error("expected a question");
+		if (saved.status !== "waiting") throw Error("expected a waiting review");
 		const grant = await resume(saved, { choice: "approve" }, stages, { policy: base });
 		if (grant.status !== "approved") throw Error("expected approval");
 		expect(JSON.stringify(waiting)).toContain("from the host");
@@ -268,8 +268,8 @@ describe.skipIf(!engine)("execution", () => {
 			};
 			const stages = [human()];
 			const pending = await review({ action, access }, stages, { policy });
-			if (pending.status !== "waiting") throw Error("expected question");
-			expect(pending.question.prompt).toContain((kind === "read" ? "read" : "write") + " " + target);
+			if (pending.status !== "waiting") throw Error("expected a waiting review");
+			expect(pending.request.access).toEqual(access);
 			const grant = await resume(pending, { choice: "approve" }, stages, { policy });
 			if (grant.status !== "approved") throw Error("expected approval");
 			expect(await execute(policy, approved(action, NO_GRANTS))).toMatchObject({

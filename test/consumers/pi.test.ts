@@ -15,7 +15,7 @@ import { engine, workspace } from "./fixture.ts";
 
 test.skipIf(!engine)("Pi dispatches a reviewed file write through a registered tool", async () => {
 	const cwd = workspace();
-	const path = join(cwd, "notes");
+	const path = join(cwd, "notes", "meetings", "today.txt");
 	const policy: Policy = { network: false, unixSockets: false, paths: [{ path: cwd, mode: "write" }] };
 	const agentDir = join(cwd, "agent");
 	const settingsManager = SettingsManager.inMemory();
