@@ -1,4 +1,4 @@
-import type { Ask, Outcome, Question, Review } from "./review.ts";
+import type { Answer, Outcome, RequestApproval, Review } from "./review.ts";
 
 type Check = (value: unknown, at: string) => void;
 
@@ -99,16 +99,28 @@ const action = oneOf("kind", {
 	edit: object({ kind: is("edit"), path: string, edits: list(object({ oldText: string, newText: string })) }),
 });
 
-const outcome = oneOf("outcome", {
+const outcomes = {
 	approve: object({ outcome: is("approve"), access: grant, reason: string }, { data: json }),
 	deny: object({ outcome: is("deny"), reason: string }, { data: json }),
 	pass: object({ outcome: is("pass") }, { reason: string, data: json }),
+};
+
+const outcome = oneOf("outcome", outcomes);
+
+const reply = oneOf("outcome", {
+	...outcomes,
+	"request-approval": object({ outcome: is("request-approval") }),
 });
 
-const question = object(
-	{ prompt: string, choices: list(object({ id: string, label: string })) },
-	{ detail: string, note: object({ prompt: string }, { with: list(string) }) },
-);
+const unanswered = oneOf("unanswered", {
+	dismissed: object({ unanswered: is("dismissed") }),
+	nobody: object({ unanswered: is("nobody") }),
+});
+
+const choice = oneOf("choice", {
+	approve: object({ choice: is("approve") }),
+	deny: object({ choice: is("deny") }, { text: string }),
+});
 
 const base = {
 	request: object({ action, access: grant }, { reason: string }),
@@ -118,7 +130,7 @@ const base = {
 const review = oneOf("status", {
 	approved: object({ ...base, status: is("approved"), by: string, access: grant, reason: string }),
 	denied: object({ ...base, status: is("denied"), by: string, reason: string }, { failed: is(true) }),
-	waiting: object({ ...base, status: is("waiting"), stage: string, question }),
+	waiting: object({ ...base, status: is("waiting"), stage: string }),
 });
 
 export function checkStageIds(ids: string[], at = "review.stages"): void {
@@ -126,21 +138,15 @@ export function checkStageIds(ids: string[], at = "review.stages"): void {
 		invalid(at, "requires a unique ID for each stage, with no blank IDs");
 }
 
-function checkQuestion({ choices, note }: Question): void {
-	const ids = new Set(choices.map(({ id }) => id));
-	if (ids.size !== choices.length || choices.some(({ id }) => !id.trim()))
-		invalid("review.question.choices", "must have unique nonblank IDs");
-	if (note?.with?.some((id) => !ids.has(id))) invalid("review.question.note.with", "refers to an unknown choice");
+/** A stage must produce a reply that can be saved and restored. */
+export function checkReply(value: Outcome | RequestApproval): void {
+	reply(value, "review.steps.outcome");
 }
 
-/** A stage must produce a reply that can be saved and restored. */
-export function checkReply(reply: Ask | Outcome): void {
-	if (reply?.outcome === "ask") {
-		question(reply.question, "review.question");
-		checkQuestion(reply.question);
-	} else {
-		outcome(reply, "review.steps.outcome");
-	}
+/** An answer is an approval, a denial that may carry text, or one way of going unanswered, and nothing more. */
+export function checkAnswer(value: Answer): void {
+	const shape = isPlainObject(value) && Object.hasOwn(value, "unanswered") ? unanswered : choice;
+	shape(value, "answer");
 }
 
 /**
@@ -152,10 +158,7 @@ export function parseReview(value: unknown): Review {
 	review(value, "review");
 	const record = value as Review;
 	const stages = record.steps.map(({ stage }) => stage);
-	if (record.status === "waiting") {
-		stages.push(record.stage);
-		checkQuestion(record.question);
-	}
+	if (record.status === "waiting") stages.push(record.stage);
 	checkStageIds(stages, "review.steps");
 	return record;
 }

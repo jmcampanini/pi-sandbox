@@ -12,19 +12,21 @@ export interface Policy {
 	paths: readonly PathRule[];
 }
 
-export interface Grant {
+export type Grant = {
 	network: boolean;
 	unixSockets: boolean;
-	read: readonly string[];
-	write: readonly string[];
-}
+	read: string[];
+	write: string[];
+};
 
 export const NO_GRANTS: Grant = Object.freeze({
 	network: false,
 	unixSockets: false,
-	read: Object.freeze([]),
-	write: Object.freeze([]),
+	read: [],
+	write: [],
 });
+Object.freeze(NO_GRANTS.read);
+Object.freeze(NO_GRANTS.write);
 
 export type Permission = { path: string; mode: PathMode };
 
@@ -171,11 +173,11 @@ export function applyGrant(
 	privateMounts: readonly Permission[] = [],
 ) {
 	const rules = new Map(base.permissions.map((permission) => [permission.path, permission]));
-	const additional = {
+	const additional: Grant = {
 		network: grant.network && !policy.network,
 		unixSockets: grant.unixSockets && !policy.unixSockets,
-		read: [] as string[],
-		write: [] as string[],
+		read: [],
+		write: [],
 	};
 	for (const mode of ["write", "read"] as const) {
 		for (const { path } of shallowFirst(grant[mode].map((path) => ({ path })))) {
