@@ -1,190 +1,204 @@
-import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import type { SpecificAccess } from "./access.ts";
+import { isAbsolute, resolve, sep } from "node:path";
+import { OperationError, RefusalError } from "./operations.ts";
 
-/** What a sandboxed command may do with a path: change it, only read it, or neither. */
-export type PathMode = "write" | "read" | "deny";
-
-export interface PathRule {
-	path: string;
-	mode: PathMode;
-	locked?: boolean;
-}
-
-/** A path somebody named, and the place it led to when it was resolved. */
-export interface PinnedPath {
-	/** The path as it was named, made absolute, with its links left in. */
-	spelled: string;
-	/** The same path with every link resolved. */
-	path: string;
-}
-
-/** A path that stays read-only inside a writable one. */
-export interface ProtectedPath {
-	path: string;
-}
+export type PathMode = "deny" | "read" | "write";
+export type PathRule =
+	| { path: string; mode: "write"; locked?: false }
+	| { path: string; mode: "deny" | "read"; locked?: boolean };
 
 export interface Policy {
 	network: boolean;
+	unixSockets: boolean;
 	paths: readonly PathRule[];
 }
 
-/** A place paths are resolved from. */
-export interface Place {
-	cwd: string;
-	home: string;
-}
-
-/** What one sandboxed command may reach, as absolute paths with symlinks resolved. */
-export interface ResolvedPolicy {
+export interface Grant {
 	network: boolean;
-	/** One rule to a path. The deepest rule that holds a path decides, and a path no rule holds can only be read. */
-	paths: PathRule[];
-	/** Paths that stay read-only inside a writable one. No grant short of leaving the sandbox opens them. */
-	readOnly: ProtectedPath[];
+	unixSockets: boolean;
+	read: readonly string[];
+	write: readonly string[];
 }
 
-const REACH: Record<PathMode, number> = { deny: 0, read: 1, write: 2 };
+export const NO_GRANTS: Grant = Object.freeze({
+	network: false,
+	unixSockets: false,
+	read: Object.freeze([]),
+	write: Object.freeze([]),
+});
 
-export function lockedMode(rules: readonly PathRule[], path: string): PathMode | undefined {
-	let limit: PathMode | undefined;
-	for (const rule of rules) {
-		if (!rule.locked || !isInside(path, rule.path)) continue;
-		if (limit === undefined || REACH[rule.mode] < REACH[limit]) limit = rule.mode;
-	}
-	return limit;
-}
+export type Permission = { path: string; mode: PathMode };
 
-/** Keep nested overrides and grants within all ancestor locks. Only the engine needs mount exceptions. */
-export function resolvePolicy(base: Policy, access: "sandbox" | SpecificAccess): ResolvedPolicy {
-	const readOnly = base.paths.filter((r) => r.locked && r.mode === "read").map(({ path }) => ({ path }));
-	const rules = new Map<string, PathRule>();
-	const set = (path: string, mode: PathMode, locked?: boolean) => {
-		if (!isAbsolute(path) || resolve(path) !== path)
-			throw new Error(`Expected a normalized absolute path, got ${path}`);
-		const cap = lockedMode(base.paths, path);
-		if (cap !== undefined && REACH[cap] < REACH[mode]) mode = cap;
-		if (mode === "write" && isProtected(path, readOnly)) mode = "read";
-		rules.set(path, { path, mode, ...(locked ? { locked: true } : {}) });
-	};
-
-	for (const rule of base.paths) set(rule.path, rule.mode, rule.locked);
-	if (access !== "sandbox") {
-		for (const mode of ["write", "read"] as const) {
-			for (const path of access[mode]) {
-				const current = modeAt([...rules.values()], path);
-				if (REACH[mode] > REACH[current] || (isInside(path, "/dev") && !rules.has(path)))
-					set(path, REACH[current] > REACH[mode] ? current : mode, rules.get(path)?.locked);
-			}
-		}
-	}
-	const paths = [...rules.values()].filter(
-		({ path }) =>
-			!base.paths.some(
-				(rule) => rule.locked && rule.mode === "deny" && rule.path !== path && isInside(path, rule.path),
-			),
-	);
-	return { network: base.network || (access !== "sandbox" && access.network), paths, readOnly };
-}
-
-/** What the rules let a command do with `path`. */
-export function modeAt(rules: readonly PathRule[], path: string): PathMode {
-	const holding = rules.filter((rule) => isInside(path, rule.path));
-	const mode = shallowFirst(holding).at(-1)?.mode ?? "read";
-	const cap = lockedMode(holding, path);
-	return cap !== undefined && REACH[cap] < REACH[mode] ? cap : mode;
-}
-
-/** Entries in the order a sandbox applies them: one for a path comes after every one for a folder above it. */
-export function shallowFirst<T extends { path: string }>(entries: readonly T[]): T[] {
-	return entries.toSorted((a, b) => a.path.length - b.path.length);
-}
-
-/**
- * A pinned path that no longer leads where it did, because a link at the path or above it is new or points
- * elsewhere. A command can leave such a link in a folder it may write, and a rule resolved again would follow it.
- */
-export function redirected(pins: readonly PinnedPath[]): { path: string; to: string } | undefined {
-	for (const { spelled, path } of pins) {
-		const to = canonical(spelled);
-		if (to !== path) return { path: spelled, to };
-	}
-	return undefined;
-}
-
-/** Whether `path` stays read-only whatever is granted. */
-export function isProtected(path: string, readOnly: readonly ProtectedPath[]): boolean {
-	return readOnly.some((kept) => isInside(path, kept.path));
-}
-
-/** Expands a leading `~`, resolves a relative path against `cwd`, and resolves symlinks in the part that exists. */
-export function pinPath(path: string, where: Place): PinnedPath {
-	const spelled = resolve(where.cwd, path === "~" || path.startsWith("~/") ? join(where.home, path.slice(1)) : path);
-	return { spelled, path: canonical(spelled) };
-}
-
-/**
- * The first link on the way to `path` that a command could ever replace: one reached through a folder this user
- * owns or can write, where the link or a folder above it can be swapped for another. A link with no such folder
- * above it, such as `/tmp` on macOS, stays what it is. A rule whose path leads through a replaceable link would
- * give its access to wherever a command later points that link.
- */
-export function replaceableLink(path: string): string | undefined {
-	const pending = path.split(sep).filter((name) => name !== "");
-	let folder = "/";
-	let swappable = ownedOrWritable(folder);
-	for (let followed = 0; pending.length > 0;) {
-		const name = pending.shift();
-		if (name === undefined || name === ".") continue;
-		if (name === "..") {
-			folder = dirname(folder);
-			continue;
-		}
-
-		const next = join(folder, name);
-		const stats = lstatSync(next, { throwIfNoEntry: false });
-		if (stats === undefined) return undefined;
-		if (!stats.isSymbolicLink()) {
-			folder = next;
-			swappable ||= ownedOrWritable(folder);
-			continue;
-		}
-		if (swappable || ++followed > MOST_LINKS) return next;
-
-		const target = readlinkSync(next);
-		if (isAbsolute(target)) folder = "/";
-		pending.unshift(...target.split(sep).filter((part) => part !== ""));
-	}
-	return undefined;
-}
-
-/** More links than any real path chains together, so a loop of links ends the walk. */
-const MOST_LINKS = 40;
-
-function ownedOrWritable(folder: string): boolean {
-	if (statSync(folder).uid === process.getuid?.()) return true;
-	try {
-		accessSync(folder, constants.W_OK);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-export function absolutePath(path: string, where: Place): string {
-	return pinPath(path, where).path;
+export interface EffectivePolicy {
+	network: boolean;
+	unixSockets: boolean;
+	permissions: readonly Permission[];
 }
 
 export function isInside(path: string, folder: string): boolean {
 	return path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
 }
 
-/** Resolves symlinks in the part of the path that exists. Both sandboxes match the real path. */
-function canonical(path: string): string {
-	try {
-		return realpathSync(path);
-	} catch {
-		const parent = dirname(path);
-		return parent === path ? path : join(canonical(parent), basename(path));
+export function shallowFirst<T extends { path: string }>(entries: readonly T[]): T[] {
+	return entries.toSorted((a, b) => a.path.length - b.path.length || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+function closestRule(permissions: readonly Permission[], path: string): Permission | undefined {
+	let closest: Permission | undefined;
+	for (const rule of permissions) {
+		if ((!closest || rule.path.length > closest.path.length) && isInside(path, rule.path)) closest = rule;
 	}
+	return closest;
+}
+
+export function modeAt(permissions: readonly Permission[], path: string): PathMode {
+	return closestRule(permissions, path)?.mode ?? "read";
+}
+
+/** A private mount replaces the host tree. Only an explicit bind inside it exposes a host descendant. */
+export function hostModeAt(
+	permissions: readonly Permission[],
+	path: string,
+	privateMounts: readonly Permission[],
+): PathMode | undefined {
+	const rule = closestRule(permissions, path);
+	const root = closestRule(privateMounts, path)?.path;
+	if (
+		root &&
+		(!rule || rule.path.length < root.length || (rule.path === root && path !== root && rule.mode !== "deny"))
+	)
+		return undefined;
+	return rule?.mode;
+}
+
+export function checkAbsolute(path: string, code: "invalid_policy" | "invalid_grant" | "invalid_operation"): void {
+	if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0") || resolve(path) !== path) {
+		const message = `Expected a normalized absolute path, got ${path}`;
+		const detail = typeof path === "string" ? { message, path } : { message };
+		if (code === "invalid_operation") throw new OperationError({ code, ...detail });
+		throw new RefusalError({ code, ...detail });
+	}
+}
+
+const REACH = { deny: 0, read: 1, write: 2 };
+
+export function ceiling(paths: readonly PathRule[], path: string): PathMode {
+	let cap: PathMode = "write";
+	for (const rule of paths) {
+		if (rule.locked && isInside(path, rule.path) && REACH[rule.mode] < REACH[cap]) cap = rule.mode;
+	}
+	return cap;
+}
+
+function validateRule(rule: Permission & { locked?: boolean }): void {
+	if (!rule || typeof rule !== "object")
+		throw new RefusalError({ code: "invalid_policy", message: "Expected a path rule." });
+	const { path, mode, locked } = rule;
+	checkAbsolute(path, "invalid_policy");
+	if (
+		typeof mode !== "string" ||
+		!Object.hasOwn(REACH, mode) ||
+		(locked !== undefined && typeof locked !== "boolean")
+	) {
+		throw new RefusalError({ code: "invalid_policy", path, message: `Invalid path rule for ${path}.` });
+	}
+	if (mode === "write" && locked) {
+		throw new RefusalError({ code: "invalid_policy", path, message: `A write rule cannot be locked: ${path}` });
+	}
+}
+
+function checkFlags(value: Policy | Grant): boolean {
+	return typeof value.network === "boolean" && typeof value.unixSockets === "boolean";
+}
+
+const isArray: (value: unknown) => boolean = Array.isArray;
+
+function validatePolicy(policy: Policy): void {
+	if (!policy || !checkFlags(policy) || !isArray(policy.paths)) {
+		throw new RefusalError({ code: "invalid_policy", message: "A policy requires network, unixSockets and paths." });
+	}
+	const seen = new Set<string>();
+	for (const rule of policy.paths) {
+		validateRule(rule);
+		if (seen.has(rule.path)) {
+			throw new RefusalError({
+				code: "duplicate_path",
+				path: rule.path,
+				message: `Duplicate policy path: ${rule.path}`,
+			});
+		}
+		seen.add(rule.path);
+	}
+}
+
+export function compilePolicy(policy: Policy): EffectivePolicy {
+	validatePolicy(policy);
+	const permissions: Permission[] = [];
+	for (const { path, mode } of shallowFirst(policy.paths)) {
+		const cap = ceiling(policy.paths, path);
+		permissions.push({ path, mode: REACH[mode] > REACH[cap] ? cap : mode });
+	}
+	return { network: policy.network, unixSockets: policy.unixSockets, permissions };
+}
+
+export function validateGrant(grant: Grant): void {
+	if (!grant || !checkFlags(grant) || !isArray(grant.write) || !isArray(grant.read)) {
+		throw new RefusalError({
+			code: "invalid_grant",
+			message: "A grant requires network, unixSockets, read and write.",
+		});
+	}
+	for (const path of [...grant.read, ...grant.write]) checkAbsolute(path, "invalid_grant");
+}
+
+export function hasGrant(grant: Grant): boolean {
+	return grant.network || grant.unixSockets || grant.read.length > 0 || grant.write.length > 0;
+}
+
+export function matchesFileGrant(grant: Grant, kind: "read" | "write" | "edit", path: string): boolean {
+	return (
+		!hasGrant(grant) ||
+		(!grant.network &&
+			!grant.unixSockets &&
+			grant.read.length + grant.write.length === 1 &&
+			grant[kind === "read" ? "read" : "write"][0] === path)
+	);
+}
+
+export function applyGrant(
+	policy: Policy,
+	base: EffectivePolicy,
+	grant: Grant,
+	privateMounts: readonly Permission[] = [],
+) {
+	const rules = new Map(base.permissions.map((permission) => [permission.path, permission]));
+	const additional = {
+		network: grant.network && !policy.network,
+		unixSockets: grant.unixSockets && !policy.unixSockets,
+		read: [] as string[],
+		write: [] as string[],
+	};
+	for (const mode of ["write", "read"] as const) {
+		for (const { path } of shallowFirst(grant[mode].map((path) => ({ path })))) {
+			if (REACH[mode] > REACH[ceiling(policy.paths, path)]) {
+				throw new RefusalError({ code: "locked", path, message: `${path} is locked in the sandbox.` });
+			}
+			const existing = hostModeAt([...rules.values()], path, privateMounts);
+			const mount = closestRule(privateMounts, path);
+			const fallback = mount && path !== mount.path ? mount.mode : "read";
+			if (REACH[existing ?? fallback] >= REACH[mode]) continue;
+			additional[mode].push(path);
+			rules.set(path, { path, mode });
+		}
+	}
+	const permissions: Permission[] = [];
+	for (const rule of shallowFirst([...rules.values()])) {
+		if (hostModeAt(permissions, rule.path, privateMounts) === rule.mode) continue;
+		permissions.push(rule);
+	}
+	const effective: EffectivePolicy = {
+		network: policy.network || grant.network,
+		unixSockets: policy.unixSockets || grant.unixSockets,
+		permissions,
+	};
+	return { effective, additional };
 }

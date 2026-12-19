@@ -1,27 +1,32 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { findEngine, inShell } from "./engine.ts";
-import { helperProgram } from "./helper.ts";
-import { type ResolvedPolicy as Policy, resolvePolicy } from "./policy.ts";
-import { run } from "./run.ts";
+import { createEngine, type Engine, NO_GRANTS, type Operation, type Policy } from "./index.ts";
 
-const engine = findEngine([process.cwd(), realpathSync(tmpdir())]);
-const noSandbox = "problem" in engine;
+let engine: Engine;
+let unavailable = false;
+try {
+	engine = await createEngine();
+} catch (error) {
+	if (process.env.SANDBOX_TESTS === "required" || process.env.SANDBOX_PROC) throw error;
+	unavailable = true;
+}
 
-it.runIf(process.env.SANDBOX_TESTS === "required")("finds a sandbox where the tests must run in one", () => {
-	expect(engine).not.toHaveProperty("problem");
-});
-
-it.runIf(Boolean(process.env.SANDBOX_PROC))("gives the sandbox the /proc this machine is expected to allow", () => {
-	expect(engine).toHaveProperty("proc", process.env.SANDBOX_PROC);
-});
-
-describe.skipIf(noSandbox)("a launch", () => {
+describe.skipIf(unavailable)("sandbox execution", () => {
 	let root: string;
 	let project: string;
 	let outside: string;
+	let policy: Policy;
 	const path = process.env.PATH;
 
 	beforeEach(() => {
@@ -31,6 +36,14 @@ describe.skipIf(noSandbox)("a launch", () => {
 		mkdirSync(join(project, ".host"), { recursive: true });
 		mkdirSync(outside);
 		writeFileSync(join(outside, "reader's notes.txt"), "kept outside\n");
+		policy = {
+			network: false,
+			unixSockets: false,
+			paths: [
+				{ path: project, mode: "write" },
+				{ path: join(project, ".host"), mode: "read", locked: true },
+			],
+		};
 	});
 
 	afterEach(() => {
@@ -38,98 +51,391 @@ describe.skipIf(noSandbox)("a launch", () => {
 		rmSync(root, { recursive: true, force: true });
 	});
 
-	const policy = (extra: { deny?: string[] } = {}): Policy =>
-		resolvePolicy(
-			{
-				network: false,
+	const command = (script: string): Operation => ({ kind: "run", argv: ["/bin/sh", "-c", script], cwd: project });
 
-				paths: [
-					{ path: project, mode: "write" },
-					{ path: join(project, ".host"), mode: "read", locked: true },
-					...(extra.deny ?? []).map((denied) => ({ path: denied, mode: "deny" as const })),
-				],
-			},
-			"sandbox",
-		);
-
-	const sandboxed = async (command: string, under: Policy): Promise<{ exitCode: number; output: string }> => {
-		if ("problem" in engine) throw new Error(engine.problem);
-		const chunks: Buffer[] = [];
-		const launch = engine.launch(inShell(command), under);
-		const { exitCode } = await run(launch, { cwd: project, onOutput: (data) => void chunks.push(data) });
-		return { exitCode, output: Buffer.concat(chunks).toString() };
-	};
-
-	it("rejects a policy path redirected after resolution on direct launch", () => {
-		if ("problem" in engine) throw new Error(engine.problem);
+	it("revalidates paths after checking access", async () => {
 		const folder = join(project, ".host");
-		const resolved = policy();
+		const op = command("touch started");
+		expect(await engine.checkAccess(policy, op, NO_GRANTS)).toMatchObject({ status: "within-policy" });
 		rmSync(folder, { recursive: true });
 		symlinkSync(outside, folder);
-		expect(() => engine.launch(inShell("true"), resolved)).toThrow(folder);
+		expect(await engine.execute(policy, op, NO_GRANTS)).toMatchObject({
+			status: "refused",
+			reason: { code: "redirected_path", path: folder },
+		});
+		expect(existsSync(join(project, "started"))).toBe(false);
 	});
 
-	it("lets a program write where the policy says it may, and read but not write anywhere else", async () => {
-		const result = await sandboxed(
-			`echo made > made.txt && cat "../outside/reader's notes.txt" && echo taken > ../outside/taken.txt`,
-			policy(),
-		);
+	it.each([true, false])(
+		"refuses a hidden working directory until explicitly accessible (locked %s)",
+		async (locked) => {
+			const hidden: Policy = { ...policy, paths: [{ path: project, mode: "deny", locked }] };
+			const op = command("pwd");
+			const refusal = { status: "refused", reason: { code: locked ? "locked" : "denied_path", path: project } };
+			expect(await engine.checkAccess(hidden, op, NO_GRANTS)).toMatchObject(refusal);
+			expect(await engine.execute(hidden, op, NO_GRANTS)).toMatchObject(refusal);
+			const grant = { ...NO_GRANTS, read: [project] };
+			expect(await engine.checkAccess(hidden, op, grant)).toMatchObject(
+				locked ? refusal : { status: "needs-grant", grant },
+			);
+		},
+	);
 
+	it("distinguishes a command failure from refusal, preserving both streams", async () => {
+		const op = command(
+			`echo made > made.txt && cat "../outside/reader's notes.txt" && echo taken > ../outside/taken.txt`,
+		);
+		const result = await engine.execute(policy, op, NO_GRANTS);
+		if (result.status !== "completed") throw Error(JSON.stringify(result));
 		expect(result.exitCode).not.toBe(0);
-		expect(result.output).toContain("kept outside\n");
+		expect(result.stdout.toString()).toBe("kept outside\n");
+		expect(result.stderr.toString()).toContain("taken.txt");
 		expect(readFileSync(join(project, "made.txt"), "utf8")).toBe("made\n");
-		expect(() => readFileSync(join(outside, "taken.txt"))).toThrow(/ENOENT/);
+		expect(existsSync(join(outside, "taken.txt"))).toBe(false);
+	});
+
+	it("streams both complete command outputs and keeps the first and last 512 KiB of each", async () => {
+		const head = Buffer.alloc(524288, 0x41);
+		const tail = Buffer.alloc(524288, 0x42);
+		const full = Buffer.concat([head, Buffer.alloc(700001, 0x43), tail]);
+		writeFileSync(join(project, "large"), full);
+		const stdout: Buffer[] = [];
+		const stderr: Buffer[] = [];
+		const result = await engine.execute(policy, command("cat large; printf x >&2; cat large >&2"), NO_GRANTS, {
+			onOutput: (chunk) => stdout.push(chunk),
+			onErrorOutput: (chunk) => stderr.push(chunk),
+		});
+		expect(Buffer.concat(stdout).equals(full)).toBe(true);
+		expect(Buffer.concat(stderr).equals(Buffer.concat([Buffer.from("x"), full]))).toBe(true);
+		expect(result).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdoutBytes: 1748577,
+			stderrBytes: 1748578,
+			stdoutTruncated: true,
+			stderrTruncated: true,
+		});
+		if (result.status !== "completed") throw Error(result.status);
+		expect(Buffer.concat([head, tail]).equals(result.stdout)).toBe(true);
+		expect(Buffer.concat([Buffer.from("x"), head.subarray(1), tail]).equals(result.stderr)).toBe(true);
+	});
+
+	it("keeps every byte through the exact command output limit, including a partially filled tail", async () => {
+		const full = Buffer.concat([Buffer.alloc(524288, 65), Buffer.alloc(524288, 66)]);
+		const partial = Buffer.concat([Buffer.alloc(524288, 67), Buffer.of(0xff)]);
+		writeFileSync(join(project, "full"), full);
+		writeFileSync(join(project, "partial"), partial);
+		const result = await engine.execute(policy, command("cat full; cat partial >&2"), NO_GRANTS);
+		expect(result).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdoutBytes: 1_048_576,
+			stderrBytes: 524_289,
+			stdoutTruncated: false,
+			stderrTruncated: false,
+		});
+		if (result.status !== "completed") throw Error(result.status);
+		expect(full.equals(result.stdout)).toBe(true);
+		expect(partial.equals(result.stderr)).toBe(true);
+	});
+
+	it("rejects nonregular inputs before starting a file read", async () => {
+		const op = { kind: "read", path: "/dev/null" } as const;
+		const failure = { status: "failed", reason: { code: "invalid_operation", path: op.path } };
+		expect(await engine.checkAccess(policy, op, NO_GRANTS)).toMatchObject(failure);
+		expect(await engine.execute(policy, op, NO_GRANTS)).toMatchObject(failure);
+	});
+
+	it.runIf(process.platform === "linux" && existsSync("/dev/shm"))(
+		"requires a grant to read a host file beneath the private dev mount",
+		async () => {
+			const dir = mkdtempSync("/dev/shm/sandbox-");
+			try {
+				const path = join(dir, "note");
+				writeFileSync(path, "visible");
+				const op = { kind: "run", cwd: project, argv: ["/bin/cat", path] } as const;
+				const grant = { ...NO_GRANTS, read: [path] };
+				expect(await engine.checkAccess(policy, op, grant)).toEqual({ status: "needs-grant", grant });
+				expect(await engine.execute(policy, op, grant)).toMatchObject({
+					status: "completed",
+					exitCode: 0,
+					stdout: Buffer.from("visible"),
+				});
+				expect(await engine.execute(policy, { kind: "read", path }, NO_GRANTS)).toMatchObject({
+					status: "refused",
+					reason: { code: "invalid_grant" },
+				});
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.runIf(process.platform === "linux")("reads the sandbox's proc files without mounting host entries", async () => {
+		const path = "/proc/version";
+		const op = { kind: "read", path } as const;
+		expect(await engine.checkAccess(policy, op, NO_GRANTS)).toEqual({ status: "within-policy" });
+		const result = await engine.execute(policy, op, NO_GRANTS);
+		if (result.status !== "completed") throw new Error(result.status);
+		expect(Buffer.from(result.stdout).toString()).toContain("Linux");
+		const grant = { ...NO_GRANTS, read: [path] };
+		expect(await engine.checkAccess(policy, command("cat /proc/version"), grant)).toEqual({ status: "within-policy" });
+	});
+
+	it("returns the entire file when streaming a large read", async () => {
+		const path = join(project, "large");
+		const content = Buffer.alloc(1_048_577, 0xff);
+		writeFileSync(path, content);
+		const chunks: Buffer[] = [];
+		const result = await engine.execute(policy, { kind: "read", path }, NO_GRANTS, {
+			onOutput: (chunk) => chunks.push(chunk),
+		});
+		expect(result).toMatchObject({ status: "completed", stdoutBytes: 1_048_577, stdoutTruncated: false });
+		if (result.status !== "completed") throw Error(result.status);
+		expect(content.equals(result.stdout)).toBe(true);
+		expect(content.equals(Buffer.concat(chunks))).toBe(true);
+	});
+
+	it.each(["timed-out", "cancelled"] as const)("keeps partial output when %s", async (status) => {
+		const controller = new AbortController();
+		const result = await engine.execute(policy, command("printf partial; sleep 60"), NO_GRANTS, {
+			signal: controller.signal,
+			timeoutSeconds: 0.75,
+			onOutput: () => {
+				if (status === "cancelled") controller.abort();
+			},
+		});
+		expect(result).toEqual({
+			status,
+			stdout: Buffer.from("partial"),
+			stdoutBytes: 7,
+			stdoutTruncated: false,
+			stderr: Buffer.alloc(0),
+			stderrBytes: 0,
+			stderrTruncated: false,
+		});
+	});
+
+	it("starts nothing for a call already cancelled or given an invalid timeout", async () => {
+		const op = command("touch unexpected");
+		const cancelled = await engine.execute(policy, op, NO_GRANTS, { signal: AbortSignal.abort() });
+		expect(cancelled).toMatchObject({ status: "cancelled", stdoutBytes: 0, stderrBytes: 0 });
+		for (const timeoutSeconds of [0, -1, NaN, Infinity, 2_147_484]) {
+			const result = await engine.execute(policy, op, NO_GRANTS, { timeoutSeconds });
+			expect(result).toMatchObject({ status: "failed", reason: { code: "invalid_operation" } });
+		}
+		expect(existsSync(join(project, "unexpected"))).toBe(false);
+	});
+
+	it("distinguishes missing inputs from missing policy paths before and during execution", async () => {
+		const path = join(project, "gone");
+		for (const [operation, code] of [
+			[{ kind: "read", path }, "missing_path"],
+			[{ kind: "run", argv: [path], cwd: project }, "unavailable_runtime"],
+		] as const) {
+			const failed = { status: "failed", reason: { code, path, causeCode: "ENOENT" } };
+			expect(await engine.checkAccess(policy, operation, NO_GRANTS)).toMatchObject(failed);
+			expect(await engine.execute(policy, operation, NO_GRANTS)).toMatchObject(failed);
+		}
 	});
 
 	it("keeps a protected folder read-only inside a writable one", async () => {
-		const result = await sandboxed("echo changed > .host/settings.json", policy());
-
+		const result = await engine.execute(policy, command("echo changed > .host/settings.json"), NO_GRANTS);
+		if (result.status !== "completed") throw Error(JSON.stringify(result));
 		expect(result.exitCode).not.toBe(0);
-		expect(() => readFileSync(join(project, ".host/settings.json"))).toThrow(/ENOENT/);
+		expect(existsSync(join(project, ".host/settings.json"))).toBe(false);
 	});
 
-	it("shows a program nothing of a path the policy denies", async () => {
-		const command = `cat "../outside/reader's notes.txt"`;
-		expect(await sandboxed(command, policy())).toEqual({ exitCode: 0, output: "kept outside\n" });
-		const result = await sandboxed(command, policy({ deny: [outside] }));
-
+	it("applies the current policy without retaining a previous grant", async () => {
+		const op = command(`cat "../outside/reader's notes.txt"`);
+		const hidden: Policy = { ...policy, paths: [...policy.paths, { path: outside, mode: "deny" }] };
+		const grant = { ...NO_GRANTS, read: [outside] };
+		expect(await engine.checkAccess(hidden, op, grant)).toMatchObject({ status: "needs-grant", grant });
+		expect(await engine.execute(hidden, op, grant)).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdout: Buffer.from("kept outside\n"),
+		});
+		const result = await engine.execute(hidden, op, NO_GRANTS);
+		if (result.status !== "completed") throw Error(JSON.stringify(result));
 		expect(result.exitCode).not.toBe(0);
-		expect(result.output).not.toContain("kept outside");
+		expect(result.stdout.byteLength).toBe(0);
+		expect(await engine.checkAccess(policy, op, grant)).toMatchObject({ status: "within-policy" });
 	});
 
-	it("runs the file helper under the same policy as a command", async () => {
-		if ("problem" in engine) throw new Error(engine.problem);
-		const inSandbox = async (operation: "read" | "write", file: string, input?: Buffer): Promise<Buffer> => {
-			const out: Buffer[] = [];
-			const { exitCode } = await run(engine.launch(helperProgram(operation, file), policy()), {
-				cwd: "/",
-				env: { BUN_BE_BUN: "1" },
-				stdin: input,
-				onOutput: (part) => out.push(part),
-			});
-			if (exitCode !== 0) throw new Error(Buffer.concat(out).toString());
-			return Buffer.concat(out);
+	it("reopens one descendant of a hidden folder up to its ancestor's read lock", async () => {
+		const hidden = join(project, "private");
+		const shared = join(hidden, "shared");
+		mkdirSync(shared, { recursive: true });
+		writeFileSync(join(shared, "note"), "visible");
+		writeFileSync(join(hidden, "other"), "secret");
+		const limited: Policy = {
+			...policy,
+			paths: [
+				{ path: project, mode: "read", locked: true },
+				{ path: hidden, mode: "deny" },
+				{ path: shared, mode: "write" },
+			],
 		};
-
-		await inSandbox("write", join(project, "notes/first.txt"), Buffer.from("first\n"));
-
-		expect((await inSandbox("read", join(project, "notes/first.txt"))).toString()).toBe("first\n");
-		await expect(inSandbox("write", join(outside, "taken.txt"), Buffer.from("taken\n"))).rejects.toThrow(
-			/EROFS|EACCES|EPERM/,
-		);
-		expect(() => readFileSync(join(outside, "taken.txt"))).toThrow(/ENOENT/);
+		const op = command("cat private/shared/note && ! cat private/other && ! echo changed > private/shared/note");
+		expect(await engine.execute(limited, op, NO_GRANTS)).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdout: Buffer.from("visible"),
+		});
+		expect(readFileSync(join(shared, "note"), "utf8")).toBe("visible");
 	});
 
-	it.runIf(process.platform === "linux")("takes no program's word from PATH for which /proc the sandbox gets", () => {
-		const planted = join(root, "planted");
-		mkdirSync(planted);
-		writeFileSync(
-			join(planted, "true"),
-			`#!/bin/sh\n[ "$(cat /proc/1/comm)" = bwrap ] || exit 0\necho "bwrap: Can't mount proc on /proc: planted" >&2\nexit 1\n`,
-			{ mode: 0o755 },
-		);
-		process.env.PATH = `${planted}:${path}`;
-
-		expect(findEngine([])).toHaveProperty("proc", "problem" in engine ? undefined : engine.proc);
+	it("retains the exact file approval when creating a new binary file", async () => {
+		const target = join(outside, "binary");
+		const content = Uint8Array.of(0, 255, 254, 0, 45, 128);
+		const write = { kind: "write", path: target, content } as const;
+		const grant = { ...NO_GRANTS, write: [target] };
+		expect(await engine.checkAccess(policy, write, NO_GRANTS)).toMatchObject({ status: "needs-grant", grant });
+		for (const invalid of [
+			NO_GRANTS,
+			{ ...grant, network: true },
+			{ ...grant, unixSockets: true },
+			{ ...grant, write: [outside] },
+		]) {
+			expect(await engine.execute(policy, write, invalid)).toMatchObject({
+				status: "refused",
+				reason: { code: "invalid_grant" },
+			});
+			expect(existsSync(target)).toBe(false);
+		}
+		expect(await engine.execute(policy, write, grant)).toMatchObject({ status: "completed", exitCode: 0 });
+		expect(await engine.execute(policy, { kind: "read", path: target }, NO_GRANTS)).toMatchObject({
+			status: "completed",
+			stdout: Buffer.from(content),
+		});
+		expect(await engine.execute(policy, { ...write, content: Uint8Array.of(13) }, grant)).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+		});
+		expect(readFileSync(target)).toEqual(Buffer.of(13));
 	});
+
+	it("fails on missing parent directories and obsolete exclusive writes", async () => {
+		const folder = join(project, "missing");
+		const write = { kind: "write", path: join(folder, "new"), content: Buffer.from("no") } as const;
+		expect(await engine.execute(policy, write, NO_GRANTS)).toMatchObject({
+			status: "failed",
+			reason: { code: "missing_path", path: folder, causeCode: "ENOENT" },
+		});
+		expect(existsSync(folder)).toBe(false);
+		const exclusive = { ...write, path: join(project, "existing"), exclusive: true };
+		writeFileSync(exclusive.path, "keep");
+		expect(await engine.execute(policy, exclusive, NO_GRANTS)).toMatchObject({
+			status: "failed",
+			reason: { code: "invalid_operation" },
+		});
+		expect(readFileSync(exclusive.path, "utf8")).toBe("keep");
+	});
+
+	it("reports edit match failures without writing or sending diagnostics as content", async () => {
+		const file = join(project, "notes");
+		writeFileSync(file, "twice twice");
+		const chunks: Buffer[] = [];
+		for (const [oldText, detail] of [
+			["twice", { code: "edit_ambiguous", occurrences: 2 }],
+			["missing", { code: "edit_not_found" }],
+			["wice t", { code: "edit_overlap", conflictingIndex: 0 }],
+		] as const) {
+			const op = {
+				kind: "edit",
+				path: file,
+				edits: [
+					{ oldText: "twice ", newText: "first " },
+					{ oldText, newText: "once" },
+				],
+			} as const;
+			const result = await engine.execute(policy, op, NO_GRANTS, {
+				onOutput: (chunk) => chunks.push(chunk),
+				onErrorOutput: (chunk) => chunks.push(chunk),
+			});
+			expect(result).toMatchObject({ status: "failed", reason: { ...detail, path: file, editIndex: 1 } });
+		}
+		const malformed: unknown = { kind: "edit", path: file, edits: [null] };
+		expect(await engine.checkAccess(policy, malformed as Operation, NO_GRANTS)).toMatchObject({
+			status: "failed",
+			reason: { code: "invalid_edit", editIndex: 0, path: file },
+		});
+		expect(chunks).toEqual([]);
+		expect(readFileSync(file, "utf8")).toBe("twice twice");
+	});
+
+	it("fails only file operations when the policy hides the file helper", async () => {
+		const runtime = realpathSync(process.execPath);
+		const hidden: Policy = { ...policy, paths: [...policy.paths, { path: runtime, mode: "deny" }] };
+		const op = { kind: "read", path: join(outside, "reader's notes.txt") } as const;
+		expect(await engine.checkAccess(hidden, op, NO_GRANTS)).toMatchObject({
+			status: "failed",
+			reason: { code: "unavailable_runtime", path: runtime },
+		});
+		expect(await engine.execute(hidden, command("true"), NO_GRANTS)).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+		});
+	});
+
+	it("refuses to start with a missing rule even beneath a locked deny", async () => {
+		const missing = join(outside, "absent");
+		const bad: Policy = {
+			...policy,
+			paths: [
+				{ path: outside, mode: "deny", locked: true },
+				{ path: missing, mode: "read" },
+			],
+		};
+		expect(await engine.checkAccess(bad, command("true"), NO_GRANTS)).toMatchObject({
+			status: "refused",
+			reason: { code: "missing_policy_path", path: missing, causeCode: "ENOENT" },
+		});
+	});
+
+	it("refuses direct command grants beyond a lock, even beneath a granted parent", async () => {
+		const locked = join(project, ".host");
+		const grant = { ...NO_GRANTS, write: [project, locked] };
+		expect(await engine.checkAccess(policy, command("true"), grant)).toMatchObject({
+			status: "refused",
+			reason: { code: "locked", path: locked },
+		});
+		expect(await engine.execute(policy, command("touch started"), grant)).toMatchObject({
+			status: "refused",
+			reason: { code: "locked", path: locked },
+		});
+		expect(existsSync(join(project, "started"))).toBe(false);
+	});
+
+	it.runIf(Boolean(process.env.SANDBOX_PROC) || process.platform === "darwin")(
+		"reports the limitations of the discovered sandbox once",
+		async () => {
+			const limitations =
+				process.platform === "darwin"
+					? ["host_process_visibility", "best_effort_descendant_cleanup"]
+					: process.env.SANDBOX_PROC === "inherited"
+						? ["host_process_visibility"]
+						: [];
+			expect(engine.limitations).toEqual(limitations);
+			expect(Object.isFrozen(engine.limitations)).toBe(true);
+			expect(await engine.checkAccess(policy, command("true"), NO_GRANTS)).toEqual({ status: "within-policy" });
+		},
+	);
+
+	it.runIf(process.platform === "linux")(
+		"takes no program's word from PATH for which /proc the sandbox gets",
+		async () => {
+			const planted = join(root, "planted");
+			mkdirSync(planted);
+			writeFileSync(
+				join(planted, "true"),
+				`#!/bin/sh\n[ "$(cat /proc/1/comm)" = bwrap ] || exit 0\necho "bwrap: Can't mount proc on /proc: planted" >&2\nexit 1\n`,
+				{ mode: 0o755 },
+			);
+			process.env.PATH = `${planted}:${path}`;
+			const second = await createEngine();
+			expect(second.limitations).toEqual(engine.limitations);
+		},
+	);
 });

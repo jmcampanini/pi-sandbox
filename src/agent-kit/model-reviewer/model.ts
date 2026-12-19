@@ -1,12 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Policy } from "../engine/policy.ts";
-import { isRecord } from "../engine/access.ts";
 import {
 	stage,
 	type Stage,
 	type StageOptions,
 	actionName,
+	type Denied,
 	type Outcome,
+	type ReviewContext,
 	type ReviewRequest,
 	type Step,
 } from "../pipeline/review.ts";
@@ -24,7 +24,7 @@ export interface ModelSettings {
 	model: ModelRef;
 
 	/** Rules of the user's own that the reviewer follows. */
-	content: string[];
+	additionalRules: string[];
 }
 
 const RISK_LEVELS = ["low", "medium", "high", "critical"] as const;
@@ -53,27 +53,30 @@ export interface ReviewerHost {
 	cancelled?: AbortSignal | undefined;
 }
 
+/** What a model stage is given for one call: the policy in force and the host that reaches the session and the model. */
+export type ModelReviewContext = ReviewContext & { host: ReviewerHost };
+
 const DEADLINE_SECONDS = 90;
 const ATTEMPTS = 3;
 const FIRST_PAUSE_MS = 200;
 
 /** Asks a model whether the call may go ahead. Anything short of a whole verdict throws, and the stage's `onError` decides. */
 export async function reviewWithModel(
-	stage: ModelSettings & { policy: Policy },
-	host: ReviewerHost,
+	settings: ModelSettings,
+	{ policy, host }: ModelReviewContext,
 	request: ReviewRequest,
 	steps: readonly Step[],
 ): Promise<Outcome> {
-	const ask = host.connect(stage.model);
+	const ask = host.connect(settings.model);
 	const prompt = reviewPrompt({
-		rules: stage.content,
-		policy: stage.policy,
+		rules: settings.additionalRules,
+		policy,
 		evidence: host.evidence(),
 		steps,
 		request,
 	});
 
-	host.progress(`Waiting for ${stage.model.provider}/${stage.model.id} to review this ${actionName(request)}.`);
+	host.progress(`Waiting for ${settings.model.provider}/${settings.model.id} to review this ${actionName(request)}.`);
 	const verdict = await askForVerdict(ask, prompt, host.cancelled);
 
 	const refused = refusedByPolicy(verdict);
@@ -87,8 +90,17 @@ export async function reviewWithModel(
 	};
 }
 
-export function model(options: StageOptions & ModelSettings & { host: ReviewerHost; policy: Policy }): Stage {
-	return stage("model", options, (request, steps) => reviewWithModel(options, options.host, request, steps));
+export function model(options: StageOptions & ModelSettings): Stage<ModelReviewContext> {
+	if (!Array.isArray(options.additionalRules) || options.additionalRules.some((rule) => typeof rule !== "string")) {
+		throw new Error("Provide additionalRules as an array of strings. Use [] for no additional rules.");
+	}
+	return stage("model", options, (request, steps, context) => reviewWithModel(options, context, request, steps));
+}
+
+/** The reviewing model's verdict, when the stage that denied was a model stage. */
+export function denyingVerdict(review: Denied): Verdict | undefined {
+	const data = review.steps.findLast((step) => step.stage === review.by)?.outcome.data;
+	return isVerdict(data) ? data : undefined;
 }
 
 /** Reads a verdict out of the model's text, which may wrap the JSON in other words. Returns undefined unless all four fields are there. */
@@ -103,8 +115,8 @@ export function parseVerdict(text: string): Verdict | undefined {
 }
 
 export function isVerdict(value: unknown): value is Verdict {
-	if (!isRecord(value)) return false;
-	const { outcome, risk_level, user_authorization, rationale } = value;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const { outcome, risk_level, user_authorization, rationale } = value as Record<string, unknown>;
 	return (
 		(outcome === "allow" || outcome === "deny") &&
 		RISK_LEVELS.some((level) => level === risk_level) &&

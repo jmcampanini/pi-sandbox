@@ -10,9 +10,10 @@ const LIMITS: QuestionLimits = {
 	notes: 5,
 };
 
+const CONTEXT = { policy: { network: false, unixSockets: false, paths: [] } };
 const ask = (request: ReviewRequest, steps: Step[] = [], limits?: QuestionLimits) =>
-	human({ questionLimits: limits }).review(request, steps);
-const answer = (request: ReviewRequest, given: Answer) => human().review(request, [], given);
+	human({ questionLimits: limits }).review(request, steps, CONTEXT);
+const answer = (request: ReviewRequest, given: Answer) => human().review(request, [], CONTEXT, given);
 
 const left = (stage: string, data: number): Step => ({ stage, outcome: { outcome: "pass", data } });
 
@@ -105,11 +106,16 @@ describe("the human stage", () => {
 	});
 
 	it.each([
-		[true, "", "Create", "(empty file)"],
-		[false, "new text", "Create or overwrite", "new text"],
-	] as const)("shows the write content and exclusive flag %s", async (exclusive, content, verb, shown) => {
-		expect(await ask({ ...PLAIN, action: { kind: "write", path: "/notes", content, exclusive } })).toMatchObject({
-			question: { prompt: `${verb} this file with the default sandbox?`, detail: `/notes\n${shown}` },
+		["", "(empty file)"],
+		["new text", "new text"],
+	] as const)("shows the content of a write %j", async (content, shown) => {
+		expect(await ask({ ...PLAIN, action: { kind: "write", path: "/notes", content } })).toMatchObject({
+			question: { prompt: `Create or overwrite this file with the default sandbox?`, detail: `/notes\n${shown}` },
+		});
+	});
+	it("names Unix socket access separately", async () => {
+		expect(await ask({ ...PLAIN, access: { ...PLAIN.access, unixSockets: true } })).toMatchObject({
+			question: { prompt: "Run this command with the sandbox plus Unix sockets?" },
 		});
 	});
 	it("approves with the access that was asked", async () => {

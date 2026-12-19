@@ -1,5 +1,7 @@
 import { dirname } from "node:path";
-import { type ResolvedPolicy as Policy, shallowFirst } from "../policy.ts";
+import { type EffectivePolicy, modeAt, shallowFirst } from "../policy.ts";
+
+const RESOLVER = "/private/var/run/mDNSResponder";
 
 /**
  * The Mach services every sandboxed command may look up: user and group names, group membership, file watching,
@@ -23,16 +25,16 @@ const NETWORK_SERVICES = [
 
 /**
  * A `sandbox-exec` profile that gives a command the reach `policy` describes. Later rules win over earlier ones,
- * so every path is named after the folders above it, and the protected paths last.
+ * so every path is named after the folders above it, and the `kept` programs, which the sandbox itself runs, last.
  * Seatbelt matches a path as it is spelled at the time of the call, so a folder above a path a command cannot
  * write must stay where it is: once moved, everything in it would be reached under a path no rule names.
  */
-export function seatbeltProfile(policy: Policy): string {
+export function seatbeltProfile(policy: EffectivePolicy, kept: readonly string[]): string {
 	const subpath = (path: string): string => `(subpath ${quote(path)})`;
 
 	const services = policy.network ? [...SERVICES, ...NETWORK_SERVICES] : SERVICES;
-	const rules = shallowFirst(policy.paths);
-	const fixed = [...rules.filter((rule) => rule.mode !== "write"), ...policy.readOnly].map((entry) => entry.path);
+	const rules = shallowFirst(policy.permissions);
+	const fixed = [...rules.filter((rule) => rule.mode !== "write").map((rule) => rule.path), ...kept];
 	const held = [...new Set(fixed.flatMap(foldersAbove))];
 
 	return [
@@ -41,14 +43,30 @@ export function seatbeltProfile(policy: Policy): string {
 		"(deny mach-lookup)",
 		`(allow mach-lookup ${services.map((name) => `(global-name ${quote(name)})`).join(" ")})`,
 		"(deny appleevent-send)",
-		...(policy.network ? [] : ["(deny network*)"]),
+		"(deny signal)",
+		"(allow signal (target same-sandbox))",
+		"(deny network*)",
+		...(policy.network ? ["(allow network* (local ip) (remote ip))"] : []),
+		...(policy.network && !policy.unixSockets && modeAt(rules, RESOLVER) !== "deny"
+			? [`(allow network-outbound (remote unix-socket (path-literal "${RESOLVER}")))`]
+			: []),
+		...(policy.unixSockets
+			? [
+					"(allow system-socket (socket-domain AF_UNIX))",
+					"(allow network-bind (local unix-socket))",
+					"(allow network-outbound (remote unix-socket))",
+				]
+			: []),
 		"(deny file-write*)",
 		`(allow file-write* ${subpath("/dev")})`,
 		...rules.flatMap(({ path, mode }) => [
 			`(${mode === "deny" ? "deny" : "allow"} file-read* ${subpath(path)})`,
 			`(${mode === "write" ? "allow" : "deny"} file-write* ${subpath(path)})`,
+			...(policy.unixSockets
+				? [`(${mode === "deny" ? "deny" : "allow"} network-outbound (remote unix-socket ${subpath(path)}))`]
+				: []),
 		]),
-		...policy.readOnly.map(({ path }) => `(deny file-write* ${subpath(path)})`),
+		...kept.map((path) => `(deny file-write* ${subpath(path)})`),
 		...(held.length > 0
 			? [`(deny file-write-unlink ${held.map((path) => `(literal ${quote(path)})`).join(" ")})`]
 			: []),

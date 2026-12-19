@@ -1,12 +1,12 @@
-import type { Policy } from "../engine/policy.ts";
+import type { Policy } from "../../engine/index.ts";
 import { clipMiddle, type EvidenceEntry, showEvidence, tokens } from "./evidence.ts";
 import { policy } from "./policy.ts";
 import { actionName, type ReviewRequest, type Step } from "../pipeline/review.ts";
 
-/** One request to the reviewing model. `parts` are the pieces of a single user message, in order. */
+/** One request to the reviewing model. `userMessageParts` are the pieces of a single user message, in order. */
 export interface ReviewPrompt {
 	system: string;
-	parts: string[];
+	userMessageParts: string[];
 }
 
 /** An action is never shortened for review, so one over this size cannot be reviewed at all. */
@@ -44,14 +44,23 @@ export function reviewPrompt(input: {
 
 	return {
 		system: policy(input.rules),
-		parts: [transcript(input.evidence), ...notes(input.steps), currentPolicy(input.policy), plannedAction(request)],
+		userMessageParts: [
+			transcript(input.evidence),
+			...notes(input.steps),
+			currentPolicy(input.policy),
+			plannedAction(request),
+		],
 	};
 }
 
-function currentPolicy({ network, paths }: Policy): string {
+function currentPolicy({ network, unixSockets, paths }: Policy): string {
 	return [
 		">>> CURRENT SANDBOX POLICY START",
-		JSON.stringify({ network, paths: paths.map(({ path, mode, locked }) => ({ path, mode, locked })) }, null, 2),
+		JSON.stringify(
+			{ network, unixSockets, paths: paths.map(({ path, mode, locked }) => ({ path, mode, locked })) },
+			null,
+			2,
+		),
 		">>> CURRENT SANDBOX POLICY END",
 		"",
 	].join("\n");
@@ -104,7 +113,6 @@ function actionFor({ action, access, reason }: ReviewRequest) {
 				tool: "write",
 				path: action.path,
 				content: action.content,
-				exclusive: action.exclusive,
 			};
 		case "edit":
 			return { access, ...explanation, tool: "edit", path: action.path, edits: action.edits };

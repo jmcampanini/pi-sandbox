@@ -1,143 +1,263 @@
-import { spawnSync } from "node:child_process";
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
-import { chooseProcMount, type PathKind, planBubblewrap, type ProcMount } from "./linux/bubblewrap.ts";
-import { isInside, type ProtectedPath, type ResolvedPolicy as Policy } from "./policy.ts";
-import { unixSocketFilter } from "./linux/seccomp.ts";
-import { seatbeltProfile } from "./macos/seatbelt.ts";
-
-const SEATBELT = "/usr/bin/sandbox-exec";
-
-/**
- * The program this process runs as, which also runs the file helper inside the sandbox. It stays read-only in every
- * sandbox, so no write grant lets a command replace what a later helper would run as.
- */
-export const RUNTIME = realpathSync(process.execPath);
-const KEPT_RUNTIME: ProtectedPath = { path: RUNTIME };
-
-/** A program to start directly, with no shell in between, that runs another program inside the sandbox. */
-export interface Launch {
-	file: string;
-	args: string[];
-	/** What the program reads from descriptors 3 and up, in order. */
-	inputs: Buffer[];
-}
+import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { type Backend, discoverBackend, RUNTIME } from "./backend.ts";
+import { failure, helperProgram } from "./helper.ts";
+import {
+	type Edit,
+	type ExecutionOptions,
+	type ExecutionResult,
+	type AccessCheck,
+	type Limitation,
+	type Operation,
+	type Problem,
+	OperationError,
+	RefusalError,
+} from "./operations.ts";
+import {
+	applyGrant,
+	ceiling,
+	checkAbsolute,
+	compilePolicy,
+	type EffectivePolicy,
+	type Grant,
+	hasGrant,
+	matchesFileGrant,
+	modeAt,
+	NO_GRANTS,
+	type Policy,
+	validateGrant,
+} from "./policy.ts";
+import { captureOutput } from "./output.ts";
+import { run, RunStopped } from "./run.ts";
 
 export interface Engine {
-	/** How to run the program `argv` inside a sandbox with the reach `policy` describes. */
-	launch(argv: string[], policy: Policy): Launch;
-	/** On Linux, where the sandbox's /proc comes from. */
-	proc?: ProcMount;
+	/** Properties of this host's sandbox that the caller must account for. */
+	readonly limitations: readonly Limitation[];
+	/** Check a proposed operation and its requested extras without executing it or granting access. */
+	checkAccess(policy: Policy, operation: Operation, requested: Grant): Promise<AccessCheck>;
+	/** Recheck the current policy, then apply the caller-authorized grant for this invocation. */
+	execute(policy: Policy, operation: Operation, grant: Grant, options?: ExecutionOptions): Promise<ExecutionResult>;
 }
 
-/**
- * The sandbox this machine has, or why it has none. `writable` are the folders a sandboxed command can write to
- * by default: a launcher found inside one could have been planted by an earlier command, so it is passed over.
- */
-export function findEngine(writable: readonly string[]): Engine | { problem: string } {
-	if (process.platform === "darwin") {
-		if (kindOf(SEATBELT) !== "file")
-			return { problem: `${SEATBELT} is missing, and macOS commands are sandboxed with it.` };
-		return {
-			launch: (argv, policy) => {
-				checkPaths(policy);
-				return {
-					file: SEATBELT,
-					args: ["-p", seatbeltProfile({ ...policy, readOnly: [...policy.readOnly, KEPT_RUNTIME] }), ...argv],
-					inputs: [],
-				};
-			},
-		};
-	}
-	if (process.platform !== "linux")
-		return { problem: `There is no sandbox for ${process.platform}. Only Linux and macOS are supported.` };
+function diagnostic(error: unknown) {
+	const message = error instanceof Error ? error.message : String(error);
+	return error instanceof Error && "code" in error && typeof error.code === "string"
+		? { message, causeCode: error.code }
+		: { message };
+}
 
-	const filter = unixSocketFilter(process.arch);
-	if (filter === undefined)
-		return {
-			problem: `There is no Unix socket filter for ${process.arch}. Only x64 and arm64 are supported on Linux.`,
-		};
-	const bubblewrap = findOnPath("bwrap", writable);
-	if (bubblewrap === undefined) {
-		return {
-			problem:
-				"Bubblewrap was not found. Install the bubblewrap package so that bwrap is on PATH, outside the project and /tmp.",
-		};
-	}
-	// Bubblewrap itself stays read-only in every sandbox, so no write grant lets a command replace it.
-	const plan = (policy: Policy, proc: ProcMount) =>
-		planBubblewrap({ ...policy, readOnly: [...policy.readOnly, { path: bubblewrap }, KEPT_RUNTIME] }, kindOf, proc);
+function problem(error: unknown): Problem {
+	if (error instanceof OperationError) return { status: "failed", reason: error.reason };
+	if (error instanceof RefusalError) return { status: "refused", reason: error.reason };
+	return { status: "refused", reason: { code: "unsupported_policy", ...diagnostic(error) } };
+}
 
-	const empty = { network: false, paths: [], readOnly: [] };
-	const proc = chooseProcMount((tried) => {
-		const inSandbox = ["--seccomp", "0", ...plan(empty, tried).args, "--", bubblewrap, "--version"];
-		const trial = spawnSync(bubblewrap, inSandbox, {
-			input: filter,
-			encoding: "utf8",
+function checkPath(path: string, role: "policy" | "grant" | "file" | "directory" | "write"): string {
+	try {
+		if (role === "write" && !lstatSync(path, { throwIfNoEntry: false })) {
+			return checkPath(dirname(path), "directory");
+		}
+		if (realpathSync.native(path) !== path) {
+			throw new RefusalError({ code: "redirected_path", path, message: `Path ${path} must have links resolved.` });
+		}
+		if (role === "directory" && !statSync(path).isDirectory()) {
+			throw new OperationError({ code: "invalid_operation", path, message: `${path} is not a directory.` });
+		}
+		if (role === "file" && !statSync(path).isFile()) {
+			throw new OperationError({ code: "invalid_operation", path, message: `${path} is not a regular file.` });
+		}
+		return path;
+	} catch (error) {
+		if (error instanceof RefusalError || error instanceof OperationError) throw error;
+		const detail = diagnostic(error);
+		const missing = detail.causeCode === "ENOENT";
+		if (role === "policy") {
+			throw new RefusalError({ code: missing ? "missing_policy_path" : "unsupported_policy", path, ...detail });
+		}
+		if (role === "grant") throw new RefusalError({ code: "invalid_grant", path, ...detail });
+		throw new OperationError({ code: missing ? "missing_path" : "filesystem", path, ...detail });
+	}
+}
+
+function fileTarget(operation: Exclude<Operation, { kind: "run" }>, requested: Grant): string {
+	const { path, kind } = operation;
+	checkAbsolute(path, "invalid_operation");
+	if (!matchesFileGrant(requested, kind, path)) {
+		throw new RefusalError({
+			code: "invalid_grant",
+			path,
+			message: `The grant must contain only ${kind === "read" ? "read" : "write"} access to ${path}.`,
 		});
-		return trial.status === 0 ? undefined : (trial.error?.message ?? trial.stderr).trim();
-	});
-	if (typeof proc === "object") {
-		return {
-			problem: `Bubblewrap could not build a sandbox (${proc.failure}). It needs unprivileged user namespaces, which some systems turn off through AppArmor or the kernel.unprivileged_userns_clone setting.`,
-		};
+	}
+	switch (kind) {
+		case "write":
+			if ("exclusive" in operation || !(operation.content instanceof Uint8Array)) {
+				throw new OperationError({
+					code: "invalid_operation",
+					path,
+					message: "exclusive" in operation ? "Exclusive creation is unsupported." : "A write requires bytes.",
+				});
+			}
+			return checkPath(path, "write");
+		case "edit": {
+			if (!Array.isArray(operation.edits) || !operation.edits.length) {
+				throw new OperationError({ code: "invalid_edit", path, message: "Expected at least one edit." });
+			}
+			const editIndex = operation.edits.findIndex(
+				(edit: Edit) => !edit || typeof edit.oldText !== "string" || typeof edit.newText !== "string",
+			);
+			if (editIndex >= 0) {
+				throw new OperationError({ code: "invalid_edit", path, editIndex, message: "Expected oldText and newText." });
+			}
+			break;
+		}
+		case "read":
+			break;
+		default:
+			throw new OperationError({ code: "invalid_operation", message: "Unknown file operation." });
+	}
+	return checkPath(path, "file");
+}
+
+function checkProgram(program: string, policy: EffectivePolicy): void {
+	try {
+		const path = realpathSync.native(program);
+		if (modeAt(policy.permissions, path) === "deny") throw new Error(`The sandbox hides ${path}.`);
+		if (!statSync(path).isFile()) throw new Error(`${path} is not a program file.`);
+		accessSync(path, constants.X_OK);
+	} catch (error) {
+		throw new OperationError({ code: "unavailable_runtime", path: program, ...diagnostic(error) });
+	}
+}
+
+function checkArgv(argv: readonly string[]): void {
+	if (
+		!Array.isArray(argv) ||
+		typeof argv[0] !== "string" ||
+		!argv[0] ||
+		argv[0].startsWith("-") ||
+		argv.some((arg) => typeof arg !== "string" || arg.includes("\0"))
+	) {
+		throw new OperationError({ code: "invalid_operation", message: "A program requires a nonempty argv of strings." });
+	}
+}
+
+function plan(backend: Backend, policy: Policy, operation: Operation, requested: Grant) {
+	const base = compilePolicy(policy);
+	for (const { path } of base.permissions) checkPath(path, "policy");
+	validateGrant(requested);
+
+	if (!operation || typeof operation !== "object") {
+		throw new OperationError({ code: "invalid_operation", message: "Expected an operation." });
 	}
 
-	return {
-		proc,
-		launch: (argv, policy) => {
-			checkPaths(policy);
-			const { args } = plan(policy, proc);
-			return {
-				file: bubblewrap,
-				args: ["--seccomp", "3", ...args, "--", ...argv],
-				inputs: [filter],
-			};
-		},
-	};
-}
+	let argv: string[];
+	let grant: Grant;
+	if (operation.kind === "run") {
+		checkArgv(operation.argv);
+		checkAbsolute(operation.cwd, "invalid_operation");
+		checkPath(operation.cwd, "directory");
+		for (const path of [...requested.read, ...requested.write]) checkPath(path, "grant");
+		argv = [...operation.argv];
+		grant = requested;
+	} else {
+		const target = fileTarget(operation, requested);
+		checkProgram(RUNTIME, base);
+		argv = helperProgram(operation.kind, operation.path);
+		grant = { ...NO_GRANTS, [operation.kind === "read" ? "read" : "write"]: [target] };
+	}
 
-export function checkPath(path: string): void {
-	if (realpathSync.native(path) !== path) throw new Error(`Path ${path} must be absolute with links resolved.`);
-}
-
-function checkPaths(policy: Policy): void {
-	for (const { path } of [...policy.paths, ...policy.readOnly]) checkPath(path);
-}
-
-/** The program that runs `command` under `shellPath`, or under the default shell. */
-export function inShell(command: string, shellPath?: string): string[] {
-	return [shellPath ?? defaultShell(), "-c", command];
-}
-
-/**
- * The default shell (`/bin/bash`, else bash on PATH, else sh), chosen without running anything on the host:
- * a bare name is looked up again inside the sandbox.
- */
-function defaultShell(): string {
-	if (kindOf("/bin/bash") === "file") return "/bin/bash";
-	return findOnPath("bash", []) === undefined ? "sh" : "bash";
-}
-
-function findOnPath(name: string, writable: readonly string[]): string | undefined {
-	for (const folder of (process.env.PATH ?? "").split(delimiter)) {
-		if (!isAbsolute(folder)) continue;
-		try {
-			const found = realpathSync(join(folder, name));
-			if (writable.some((root) => isInside(found, root))) continue;
-			accessSync(found, constants.X_OK);
-			return found;
-		} catch {
-			// Not in this folder.
+	const { effective, additional } = applyGrant(policy, base, grant, backend.privateMounts);
+	if (hasGrant(additional)) backend.launch(argv, base);
+	const launch = backend.launch(argv, effective);
+	for (const path of grant.write) {
+		if (path === RUNTIME || path === launch.file) {
+			throw new RefusalError({ code: "locked", path, message: `${path} is a locked executable.` });
 		}
 	}
-	return undefined;
+	if (operation.kind === "run") {
+		if (modeAt(effective.permissions, operation.cwd) === "deny") {
+			throw new RefusalError({
+				code: ceiling(policy.paths, operation.cwd) === "deny" ? "locked" : "denied_path",
+				path: operation.cwd,
+				message: `The sandbox hides working directory ${operation.cwd}.`,
+			});
+		}
+		if (operation.argv[0].includes("/")) checkProgram(resolve(operation.cwd, operation.argv[0]), effective);
+	} else if (additional.write.length > 0) {
+		additional.write = [operation.path];
+	}
+	return { launch, additional };
 }
 
-function kindOf(path: string): PathKind {
-	try {
-		return statSync(path).isDirectory() ? "folder" : "file";
-	} catch {
-		return "missing";
-	}
+export async function createEngine(): Promise<Engine> {
+	const backend = discoverBackend();
+	const limitations: Limitation[] = [];
+	if (backend.proc === "inherited" || process.platform === "darwin") limitations.push("host_process_visibility");
+	if (process.platform === "darwin") limitations.push("best_effort_descendant_cleanup");
+	return {
+		limitations: Object.freeze(limitations),
+		async checkAccess(policy, operation, requested) {
+			try {
+				const { additional } = plan(backend, policy, operation, requested);
+				return hasGrant(additional) ? { status: "needs-grant", grant: additional } : { status: "within-policy" };
+			} catch (error) {
+				return problem(error);
+			}
+		},
+		async execute(policy, operation, grant, options = {}) {
+			let launch;
+			try {
+				const planned = plan(backend, policy, operation, grant);
+				if (operation.kind !== "run" && hasGrant(planned.additional) && !hasGrant(grant)) {
+					return {
+						status: "refused",
+						reason: {
+							code: "invalid_grant",
+							path: operation.path,
+							message: `${operation.path} needs more access than was approved.`,
+						},
+					};
+				}
+				launch = planned.launch;
+			} catch (error) {
+				return problem(error);
+			}
+
+			const output = captureOutput(options, operation.kind);
+			try {
+				const stdin =
+					operation.kind === "write"
+						? operation.content
+						: operation.kind === "edit"
+							? Buffer.from(JSON.stringify(operation.edits))
+							: undefined;
+				const { exitCode } = await run(launch, {
+					cwd: operation.kind === "run" ? operation.cwd : "/",
+					env: operation.kind === "run" ? options.env : { BUN_BE_BUN: "1" },
+					stdin,
+					timeoutSeconds: options.timeoutSeconds,
+					signal: options.signal,
+					onOutput: output.onOutput,
+					onErrorOutput: output.onErrorOutput,
+				});
+				const result = output.result();
+				if (exitCode !== 0 && operation.kind !== "run") {
+					return {
+						status: "failed",
+						reason: failure(new TextDecoder().decode(result.stderr), operation.path),
+					};
+				}
+				return { status: "completed", exitCode, ...result };
+			} catch (error) {
+				if (error instanceof RunStopped) {
+					return { status: error.why === "timeout" ? "timed-out" : "cancelled", ...output.result() };
+				}
+				return {
+					status: "failed",
+					reason: error instanceof OperationError ? error.reason : { code: "execution", ...diagnostic(error) },
+				};
+			}
+		},
+	};
 }

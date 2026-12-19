@@ -1,11 +1,12 @@
-import { type Access, covers, intersectAccess } from "../engine/access.ts";
-import type { Policy, PathRule } from "../engine/policy.ts";
+import { NO_GRANTS, type Grant, type PathRule } from "../../engine/index.ts";
+import { covers, intersectAccess } from "./access.ts";
 import { stage, type Stage, type StageOptions, type Outcome } from "./review.ts";
+import { checkCommandRules } from "./parse.ts";
 import { readCommandLine } from "./shell.ts";
 
 /** Matches any command that starts with `words`. */
 export type Rule = { words: string[] } & (
-	| { outcome: "approve"; access: Access }
+	| { outcome: "approve"; access: Grant }
 	| { outcome: "deny"; reason?: string }
 	/** Harmless next to an approved command, and never a reason to approve a line by itself. */
 	| { outcome: "helper" }
@@ -14,7 +15,7 @@ export type Rule = { words: string[] } & (
 export function reviewWithRules(
 	rules: readonly Rule[],
 	command: string,
-	requested: Access = "sandbox",
+	requested: Grant = NO_GRANTS,
 	paths: readonly PathRule[] = [],
 ): Outcome {
 	const line = readCommandLine(command);
@@ -52,10 +53,10 @@ function name(rule: Rule): string {
 	return rule.words.join(" ");
 }
 
-export function rules(options: StageOptions & { rules: readonly Rule[]; policy: Policy }): Stage {
-	return stage("rules", options, ({ action, access }) =>
-		action.kind === "run"
-			? reviewWithRules(options.rules, action.command, access, options.policy.paths)
-			: { outcome: "pass" },
+/** Reads the path rules of the policy each call is reviewed under, so one stage serves every call. */
+export function rules(options: StageOptions & { rules: readonly Rule[] }): Stage {
+	checkCommandRules(options?.rules);
+	return stage("rules", options, ({ action, access }, _steps, { policy }) =>
+		action.kind === "run" ? reviewWithRules(options.rules, action.command, access, policy.paths) : { outcome: "pass" },
 	);
 }

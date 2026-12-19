@@ -10,8 +10,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./engine": "./src/engine/index.ts",
-    "./pipeline": "./src/pipeline/index.ts",
-    "./model-reviewer": "./src/model-reviewer/index.ts"
+    "./agent-kit": "./src/agent-kit/index.ts",
+    "./agent-kit/model-reviewer": "./src/agent-kit/model-reviewer/index.ts"
   },
   "pi": {
     "extensions": [

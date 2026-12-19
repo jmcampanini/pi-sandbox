@@ -30,12 +30,12 @@ run = "tsc --noEmit"
 [tasks.lint-typescript]
 description = "Lint TypeScript with type-aware Oxlint rules."
 depends = ["install"]
-run = "oxlint src vitest.config.ts"
+run = "oxlint src test/consumers vitest.config.ts"
 
 [tasks.lint-fix]
 description = "Apply safe Oxlint fixes to TypeScript."
 depends = ["install"]
-run = "oxlint --fix src vitest.config.ts"
+run = "oxlint --fix src test/consumers vitest.config.ts"
 
 [tasks.format-check]
 description = "Check TypeScript formatting without changing files."
