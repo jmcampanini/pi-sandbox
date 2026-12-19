@@ -111,9 +111,11 @@ Set `TMPDIR` and tool-specific cache variables in the command environment. If a 
 
 `ifExists` omits a missing path for this policy build. It throws for invalid rules, inaccessible paths and broken or replaceable symbolic links. It cannot protect a future name. For example, a command can create a missing `.env` in a writable project. The next policy build will protect it. Keep mandatory rules unconditional so a missing path stops execution.
 
-`gitWorktree(project)` reads Git metadata without running Git. It supports an ordinary `.git` directory or a linked checkout whose Git directory sits directly under `<commonDir>/worktrees` and points back to the checkout. Submodules and `--separate-git-dir` layouts are unsupported. If discovery, `moved()` or `rules()` throws, stop and verify the checkout before trying again. This includes moves between overlapping shared directories.
+Pass the resolved, top-level checkout directory to `gitWorktree(project)`. It reads Git metadata without running Git. It supports an ordinary `.git` directory or a linked checkout whose Git directory sits directly under `<commonDir>/worktrees` and points back to the checkout. Bare repositories, symlinked `.git` entries, submodules and `--separate-git-dir` layouts are unsupported. If discovery, `moved()` or `rules()` throws, stop and verify the checkout before trying again. This includes missing pointer targets and moves between overlapping shared directories.
 
-Give the project its own rule. Use `mode: "read"` for Git inspection. Writing from a linked worktree requires access to the shared repository, so `mode: "write"` covers the whole common directory, including other worktrees' metadata. The helper locks existing `config`, `config.worktree`, `hooks`, `gitdir` and `commondir` entries and the linked checkout's `.git` pointer to read-only access. Missing files and hooks configured outside these directories need separate protection.
+Give the project its own rule. Use `mode: "read"` for Git inspection. Writing from a linked worktree requires access to the shared repository, so `mode: "write"` covers the whole common directory, including other worktrees' metadata. In the common directory and each directory under its `worktrees` folder, the helper locks existing `config`, `config.worktree`, `hooks`, `gitdir` and `commondir` entries to read-only access. It also locks the linked checkout's `.git` pointer. Missing files and hooks configured outside those directories need separate protection.
+
+These locks can prevent `git worktree move`, `remove`, `prune` and `repair` from finishing. A move or removal can change the checkout before Git fails to update its metadata. Keep worktree administration separate from sandboxed editing and commits. A grant cannot override these locks.
 
 Keep the handle from the trusted checkout. Its `git.gitDir` and `git.commonDir` hold the original paths. If `git.moved()` returns a new pair, stop the original action. The policy now hides both metadata directories, including config and hooks. Save the returned pair with the pending call and show both pairs to the reviewer.
 
@@ -212,7 +214,16 @@ console.log(decision.status);
 
 The default stage IDs are `rules`, `sandbox`, `human` and `model`. Stages that pass leave the decision to later stages. If no stage decides, the pipeline denies the request.
 
-Use `stage(id, options, reviewer)` for a custom stage. Its reviewer receives `(request, steps, context, answer)`. Return `{ outcome: "request-approval" }` to wait. The same reviewer receives the answer on resume. Return `{ outcome: "approve", access: request.access, reason: "Within limits" }` to grant the requested access or `{ outcome: "deny", reason: "Outside limits" }` to deny it. Omit unused optional fields in rules and stage replies. Explicit `undefined` values fail validation. Enable `exactOptionalPropertyTypes` to catch these mistakes in TypeScript.
+Use `stage(id, options, reviewer)` for a custom stage. Its reviewer receives `(request, steps, context, answer)`. A custom stage must give a string `reason` when it approves or denies. Command rules have their own format above.
+
+| Stage reply | Required fields besides `outcome` | Optional fields |
+| --- | --- | --- |
+| `approve` | `access`, `reason` | `data` |
+| `deny` | `reason` | `data` |
+| `pass` | None | `reason`, `data` |
+| `request-approval` | None | None |
+
+Return `{ outcome: "request-approval" }` to wait. The same reviewer receives the answer on resume. Return `{ outcome: "approve", access: request.access, reason: "Within limits" }` to grant the requested access. Omit unused optional fields in rules and stage replies. Explicit `undefined` values fail validation. Enable `exactOptionalPropertyTypes` to catch these mistakes in TypeScript.
 
 
 ## Optional model reviewer
