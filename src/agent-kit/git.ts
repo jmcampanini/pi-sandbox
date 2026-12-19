@@ -47,13 +47,12 @@ export function gitWorktree(project: string): GitWorktree {
 		rules({ mode, approvedMove }) {
 			if (mode !== "read" && mode !== "write") throw new Error('Git rules take the mode "read" or "write".');
 			const now = current();
-			if (
-				approvedMove !== undefined &&
-				(typeof approvedMove?.gitDir !== "string" || typeof approvedMove.commonDir !== "string")
-			)
-				throw new Error("An approved Git move requires both gitDir and commonDir.");
-			if (approvedMove !== undefined && !same(now, approvedMove))
-				throw new Error("The Git destination changed again. Review the new destination before executing.");
+			if (approvedMove !== undefined) {
+				if (typeof approvedMove?.gitDir !== "string" || typeof approvedMove.commonDir !== "string")
+					throw new Error("An approved Git move requires both gitDir and commonDir.");
+				if (!same(now, approvedMove))
+					throw new Error("The Git destination changed again. Review the new destination before executing.");
+			}
 
 			const dotGit = join(project, ".git");
 			const rules: PathRule[] = now.linked ? [{ path: dotGit, mode: "read", locked: true }] : [];
