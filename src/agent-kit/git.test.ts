@@ -62,7 +62,7 @@ function pointers(project: string, rule: typeof locked, name = "linked") {
 	return [rule(join(directory, "commondir")), rule(join(directory, "gitdir"))];
 }
 
-/** A denied Git directory, with its config, its hooks and the pointers of each worktree named hidden. */
+/** Hide the Git directory, its config and hooks, and each named worktree's pointers. */
 function denied(project: string, ...worktrees: string[]): PathRule[] {
 	return [
 		{ path: join(project, ".git"), mode: "deny" },
