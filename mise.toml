@@ -10,7 +10,7 @@ lockfile_platforms = ["linux-x64", "macos-arm64"]
 [tools]
 arbitre = { version = "3.0.0", workflow = "release-v3.yaml@refs/heads/main" }
 node = "26.15.1"
-"npm:markdownlint-cli2" = "0.24.2"
+"npm:markdownlint-cli2" = "0.25.0"
 
 [env]
 _.path = ["node_modules/.bin"]
