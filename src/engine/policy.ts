@@ -1,5 +1,6 @@
-import { isAbsolute, resolve, sep } from "node:path";
-import { OperationError, RefusalError } from "./operations.ts";
+import { sep } from "node:path";
+import { invalidAbsolute } from "../execution/paths.ts";
+import { RefusalError } from "./operations.ts";
 
 export type PathMode = "deny" | "read" | "write";
 export type PathRule =
@@ -72,13 +73,9 @@ export function hostModeAt(
 	return rule?.mode;
 }
 
-export function checkAbsolute(path: string, code: "invalid_policy" | "invalid_grant" | "invalid_operation"): void {
-	if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0") || resolve(path) !== path) {
-		const message = `Expected a normalized absolute path, got ${path}`;
-		const detail = typeof path === "string" ? { message, path } : { message };
-		if (code === "invalid_operation") throw new OperationError({ code, ...detail });
-		throw new RefusalError({ code, ...detail });
-	}
+function checkAbsolute(path: string, code: "invalid_policy" | "invalid_grant"): void {
+	const detail = invalidAbsolute(path);
+	if (detail) throw new RefusalError({ code, ...detail });
 }
 
 const REACH = { deny: 0, read: 1, write: 2 };

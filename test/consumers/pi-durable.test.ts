@@ -45,7 +45,7 @@ async function open(directory: string, policy: Policy) {
 				const { action, access } = task.input;
 				const check = await checkAccess(policy, action, access);
 				if (check.status !== "needs-grant") throw new Error(check.status);
-				const record = await review({ ...task.input, access: check.grant }, stages, { policy });
+				const record = await review({ ...task.input, access: check.access }, stages, { policy });
 				if (record.status !== "waiting") throw new Error(record.status);
 				return runtime.commit(
 					() => ({
@@ -98,7 +98,7 @@ test.skipIf(!engine)(
 			] as const) {
 				const request: ReviewRequest = {
 					action: { kind: "write", path, content: "approved" },
-					access: { ...NO_GRANTS, write: [path] },
+					access: { mode: "sandbox", grant: { ...NO_GRANTS, write: [path] } },
 				};
 				const id = await root.commit(
 					(tx) => tx.createTask(save, request satisfies JsonValue, { ownership: { kind: "conversation" } }),

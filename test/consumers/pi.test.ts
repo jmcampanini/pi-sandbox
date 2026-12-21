@@ -8,7 +8,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { checkAccess, execute, NO_GRANTS, review, sandbox, type Policy } from "@jmcampanini/pi-sandbox/agent-kit";
+import { checkAccess, execute, review, sandbox, type Policy } from "@jmcampanini/pi-sandbox/agent-kit";
 import { Type } from "typebox";
 import { expect, test } from "vitest";
 import { engine, workspace } from "./fixture.ts";
@@ -39,13 +39,13 @@ test.skipIf(!engine)("Pi dispatches a reviewed file write through a registered t
 						const action = { kind: "write", path, content } as const;
 						const check = await checkAccess(policy, action);
 						if (check.status !== "within-policy") throw new Error(check.status);
-						const record = await review({ action, access: NO_GRANTS }, [sandbox()], { policy });
+						const record = await review({ action, access: check.access }, [sandbox()], { policy });
 						if (record.status !== "approved") throw new Error(record.status);
 						const result = await execute(policy, record, { signal });
 						if (result.status !== "completed") throw new Error(result.status);
 						return {
 							content: [{ type: "text", text: "Saved" }],
-							details: { by: record.by, exitCode: result.exitCode },
+							details: { mode: result.mode, by: record.by, exitCode: result.exitCode },
 						};
 					},
 				});
@@ -81,7 +81,9 @@ test.skipIf(!engine)("Pi dispatches a reviewed file write through a registered t
 		]);
 		await session.prompt("Save a note.");
 		const results = session.messages.filter((message) => message.role === "toolResult");
-		expect(results).toMatchObject([{ toolName: "save_note", isError: false, details: { by: "sandbox", exitCode: 0 } }]);
+		expect(results).toMatchObject([
+			{ toolName: "save_note", isError: false, details: { mode: "sandbox", by: "sandbox", exitCode: 0 } },
+		]);
 		expect(readFileSync(path, "utf8")).toBe("meeting at noon");
 	} finally {
 		session.dispose();

@@ -14,9 +14,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Backend, discoverBackend, RUNTIME } from "./backend.ts";
+import { RUNTIME } from "../execution/helper.ts";
+import { run, RunStopped } from "../execution/run.ts";
+import { type Backend, discoverBackend } from "./backend.ts";
 import type { EffectivePolicy } from "./policy.ts";
-import { run, RunStopped } from "./run.ts";
 
 const backend = ((): Backend | { problem: unknown } => {
 	try {

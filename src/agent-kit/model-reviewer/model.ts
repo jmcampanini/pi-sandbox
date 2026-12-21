@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from "node:timers/promises";
 import {
 	stage,
 	type Stage,
@@ -57,10 +56,11 @@ export interface ReviewerHost {
 export type ModelReviewContext = ReviewContext & { host: ReviewerHost };
 
 const DEADLINE_SECONDS = 90;
-const ATTEMPTS = 3;
-const FIRST_PAUSE_MS = 200;
 
-/** Asks a model whether the call may go ahead. Anything short of a whole verdict throws, and the stage's `onError` decides. */
+/**
+ * Asks a model once whether the call may go ahead. Anything but a whole verdict throws, and the stage's `onError`
+ * decides.
+ */
 export async function reviewWithModel(
 	settings: ModelSettings,
 	{ policy, host }: ModelReviewContext,
@@ -103,21 +103,26 @@ export function denyingVerdict(review: Denied): Verdict | undefined {
 	return isVerdict(data) ? data : undefined;
 }
 
-/** Reads a verdict out of the model's text, which may wrap the JSON in other words. Returns undefined unless all four fields are there. */
+/** JSON.parse keeps only the last occurrence of each key. Count the field separators outside strings too. */
 export function parseVerdict(text: string): Verdict | undefined {
-	for (const candidate of [text, text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)]) {
-		try {
-			const value: unknown = JSON.parse(candidate);
-			if (isVerdict(value)) return value;
-		} catch {}
+	try {
+		const value: unknown = JSON.parse(text);
+		if (!isVerdict(value)) return undefined;
+		const punctuation = text.replace(/"(?:[^"\\]|\\.)*"/g, "");
+		return punctuation.match(/:/g)?.length === VERDICT_FIELDS ? value : undefined;
+	} catch {
+		return undefined;
 	}
-	return undefined;
 }
 
+const VERDICT_FIELDS = 4;
+
+/** A verdict has its four fields and no others. */
 export function isVerdict(value: unknown): value is Verdict {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const { outcome, risk_level, user_authorization, rationale } = value as Record<string, unknown>;
 	return (
+		Object.keys(value).length === VERDICT_FIELDS &&
 		(outcome === "allow" || outcome === "deny") &&
 		RISK_LEVELS.some((level) => level === risk_level) &&
 		AUTHORIZATIONS.some((level) => level === user_authorization) &&
@@ -142,19 +147,17 @@ function refusedByPolicy(verdict: Verdict): string | undefined {
 async function askForVerdict(ask: Ask, prompt: ReviewPrompt, cancelled: AbortSignal | undefined): Promise<Verdict> {
 	const deadline = AbortSignal.timeout(DEADLINE_SECONDS * 1000);
 	const stop = cancelled === undefined ? deadline : AbortSignal.any([deadline, cancelled]);
-	const stopped = new Promise<never>((_resolve, reject) => {
-		stop.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
-	});
-	stopped.catch(() => {});
 	let failure = "";
 
-	for (let attempt = 1; attempt <= ATTEMPTS && !stop.aborted; attempt++) {
+	if (!stop.aborted) {
+		const stopped = new Promise<never>((_resolve, reject) => {
+			stop.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+		});
+		stopped.catch(() => {});
 		try {
-			if (attempt > 1) await sleep(FIRST_PAUSE_MS * 2 ** (attempt - 2), undefined, { signal: stop });
 			const text = await Promise.race([ask(prompt, stop), stopped]);
-			if (stop.aborted) break;
 			const verdict = parseVerdict(text);
-			if (verdict !== undefined) return verdict;
+			if (verdict !== undefined && !stop.aborted) return verdict;
 			failure = `its answer was not a verdict: ${text.trim().slice(0, 200) || "(empty)"}`;
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
@@ -163,5 +166,5 @@ async function askForVerdict(ask: Ask, prompt: ReviewPrompt, cancelled: AbortSig
 
 	if (cancelled?.aborted) throw new Error("the review was cancelled");
 	if (deadline.aborted) throw new Error(`the review did not finish in ${DEADLINE_SECONDS} seconds`);
-	throw new Error(`the reviewer gave no verdict in ${ATTEMPTS} tries. The last one failed: ${failure}`);
+	throw new Error(`the reviewer gave no verdict: ${failure}`);
 }

@@ -69,6 +69,8 @@ describe("planBubblewrap", () => {
 			"--ro-bind",
 			"/dev/null",
 			"/home/me/.netrc",
+			"--remount-ro",
+			"/home/me/.ssh",
 		]);
 	});
 
@@ -101,6 +103,8 @@ describe("planBubblewrap", () => {
 			"--bind",
 			"/home/me/project/vendor/patches",
 			"/home/me/project/vendor/patches",
+			"--remount-ro",
+			"/home/me",
 		]);
 	});
 
@@ -135,6 +139,12 @@ describe("planBubblewrap", () => {
 			"--ro-bind",
 			"/home/me/.ssh/config",
 			"/home/me/.ssh/config",
+			"--remount-ro",
+			"/home/me/.ssh",
+			"--remount-ro",
+			"/home/me/.ssh2",
+			"--remount-ro",
+			"/home/me/.ssh2/keys",
 		]);
 	});
 
@@ -217,6 +227,8 @@ describe("planBubblewrap", () => {
 			"--ro-bind",
 			"/opt/node/bin/node",
 			"/opt/node/bin/node",
+			"--remount-ro",
+			"/usr",
 		]);
 	});
 
@@ -260,7 +272,15 @@ describe("planBubblewrap", () => {
 			},
 			host({ "/proc/sys/kernel": "folder" }),
 		);
-		expect(args).toEqual([...BASE, "--perms", "0000", "--tmpfs", "/proc/sys/kernel"]);
+		expect(args).toEqual([
+			...BASE,
+			"--perms",
+			"0000",
+			"--tmpfs",
+			"/proc/sys/kernel",
+			"--remount-ro",
+			"/proc/sys/kernel",
+		]);
 	});
 
 	it("gives a sandbox with everything hidden its own /dev and /proc back, and hides either one that is named", () => {
@@ -276,12 +296,16 @@ describe("planBubblewrap", () => {
 			"/dev",
 			"--proc",
 			"/proc",
+			"--remount-ro",
+			"/",
 		]);
 		expect(planBubblewrap({ ...POLICY, permissions: [{ path: "/proc", mode: "deny" }] }, host(known))).toEqual([
 			...BASE,
 			"--perms",
 			"0000",
 			"--tmpfs",
+			"/proc",
+			"--remount-ro",
 			"/proc",
 		]);
 	});

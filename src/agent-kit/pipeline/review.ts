@@ -1,5 +1,5 @@
 import { type Edit, type Grant, matchesFileGrant, type Policy } from "../../engine/index.ts";
-import { checkAnswer, checkReply, checkStageIds } from "./parse.ts";
+import { checkAccessShape, checkAnswer, checkReply, checkStageIds } from "./parse.ts";
 
 export type { Edit };
 
@@ -9,7 +9,13 @@ export type Action =
 	| { kind: "write"; path: string; content: string }
 	| { kind: "edit"; path: string; edits: Edit[] };
 
-export type ReviewRequest = { action: Action; access: Grant; reason?: string };
+/**
+ * Where an action runs. In the sandbox it gets the policy and this grant on top of it. On the host it runs as the
+ * user, with nothing of the sandbox around it, so there is no grant to give.
+ */
+export type Access = { mode: "sandbox"; grant: Grant } | { mode: "host" };
+
+export type ReviewRequest = { action: Action; access: Access; reason?: string };
 
 export function actionName({ action }: ReviewRequest): "command" | "read" | "change" {
 	return action.kind === "run" ? "command" : action.kind === "read" ? "read" : "change";
@@ -26,7 +32,7 @@ export type Answer = { choice: "approve" } | { choice: "deny"; text?: string } |
 
 /** Any outcome may leave `data` for later stages and for the stored review. */
 export type Outcome =
-	| { outcome: "approve"; access: Grant; reason: string; data?: Json }
+	| { outcome: "approve"; access: Access; reason: string; data?: Json }
 	| { outcome: "deny"; reason: string; data?: Json }
 	| { outcome: "pass"; reason?: string; data?: Json };
 
@@ -46,7 +52,7 @@ export type Step = {
 /** What every review has, however far it has come: its request and every stage that finished, in order. */
 type ReviewBase = { request: ReviewRequest; steps: Step[] };
 
-export type Approved = ReviewBase & { status: "approved"; by: string; access: Grant; reason: string };
+export type Approved = ReviewBase & { status: "approved"; by: string; access: Access; reason: string };
 
 export type Denied = ReviewBase & {
 	status: "denied";
@@ -102,6 +108,7 @@ export async function review<Context extends ReviewContext>(
 	context: Context,
 ): Promise<Review> {
 	const { action, access, reason } = request;
+	checkAccessShape(access, "review.request.access");
 	const recorded: ReviewRequest = {
 		action: storedAction(action),
 		access: stored(access),
@@ -124,6 +131,7 @@ export async function resume<Context extends ReviewContext>(
 	if (waiting.status !== "waiting") throw new Error("Only a waiting review can be resumed.");
 	const asked = stages.findIndex((stage) => stage.id === waiting.stage);
 	if (asked === -1) throw new Error(`Cannot resume review because stage ${waiting.stage} is missing.`);
+	checkAccessShape(waiting.request.access, "review.request.access");
 	checkAnswer(answer);
 	return runFrom(waiting.request, waiting.steps, stages, context, asked, answer);
 }
@@ -143,8 +151,10 @@ function storedAction(action: Action): Action {
 	}
 }
 
-function stored({ network, unixSockets, read, write }: Grant): Grant {
-	return { network, unixSockets, read: [...read], write: [...write] };
+function stored(access: Access): Access {
+	if (access.mode === "host") return { mode: "host" };
+	const { network, unixSockets, read, write } = access.grant;
+	return { mode: "sandbox", grant: { network, unixSockets, read: [...read], write: [...write] } };
 }
 
 async function runFrom<Context>(
@@ -163,7 +173,7 @@ async function runFrom<Context>(
 		if (typeof stage.review !== "function") throw new Error(`Stage ${stage.id} requires a review function.`);
 	}
 	const { action, access } = request;
-	if (action.kind !== "run" && !matchesFileGrant(access, action.kind, action.path))
+	if (action.kind !== "run" && access.mode === "sandbox" && !matchesFileGrant(access.grant, action.kind, action.path))
 		throw new Error(
 			`A ${action.kind} can request only ${action.kind === "read" ? "read" : "write"} access to ${action.path}.`,
 		);

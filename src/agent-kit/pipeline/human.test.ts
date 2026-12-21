@@ -21,6 +21,16 @@ describe("the human stage", () => {
 		});
 	});
 
+	it("approves the host when the host was asked, and nothing less", async () => {
+		const request = { ...ESCALATED, access: { mode: "host" } } as const;
+
+		expect(await human().review(request, [], CONTEXT, { choice: "approve" })).toEqual({
+			outcome: "approve",
+			access: { mode: "host" },
+			reason: "approved by user",
+		});
+	});
+
 	it("denies with the note the user typed", async () => {
 		expect(await answer({ choice: "deny", text: "  Use the lockfile versions.  " })).toEqual({
 			outcome: "deny",

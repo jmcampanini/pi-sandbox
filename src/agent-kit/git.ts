@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { isInside, type PathRule } from "../engine/index.ts";
+import type { PathRule } from "../engine/index.ts";
 import { ifExists } from "./paths.ts";
 
 /** Where a checkout keeps its Git metadata. An ordinary checkout has one directory for both. */
@@ -13,14 +13,7 @@ export type GitDirs = {
 
 /** A checkout's Git directories as they were when it was trusted. */
 export type GitWorktree = Readonly<GitDirs> & {
-	/**
-	 * Recheck the layout each time the policy is built. A move hides both directories and their protected files.
-	 * For one approved call, pass the reviewed destination as approvedMove to let Git read its config and hooks.
-	 * The command still needs a grant for the shared directory. A stale approval or invalid layout throws.
-	 */
-	rules(options: { mode: "read" | "write"; approvedMove?: GitDirs | undefined }): PathRule[];
-	/** The checkout's Git directories now, when they are valid and no longer the pinned ones. */
-	moved(): GitDirs | undefined;
+	rules(options: { mode: "read" | "write" }): PathRule[];
 };
 
 type Located = GitDirs & { linked: boolean };
@@ -35,48 +28,19 @@ const PROTECTED = ["config", "config.worktree", "hooks", "commondir", "gitdir"];
  */
 export function gitWorktree(project: string): GitWorktree {
 	const { gitDir, commonDir } = locate(project);
-	const pinned = { gitDir, commonDir };
-	function current() {
-		const now = locate(project);
-		if (commonDir !== now.commonDir && (isInside(commonDir, now.commonDir) || isInside(now.commonDir, commonDir)))
-			throw new Error("The original and new shared Git directories overlap. Check the checkout layout.");
-		return now;
-	}
 	return {
-		...pinned,
-		rules({ mode, approvedMove }) {
+		gitDir,
+		commonDir,
+		rules({ mode }) {
 			if (mode !== "read" && mode !== "write") throw new Error('Git rules take the mode "read" or "write".');
-			const now = current();
-			if (approvedMove !== undefined) {
-				if (typeof approvedMove?.gitDir !== "string" || typeof approvedMove.commonDir !== "string")
-					throw new Error("An approved Git move requires both gitDir and commonDir.");
-				if (!same(now, approvedMove))
-					throw new Error("The Git destination changed again. Review the new destination before executing.");
-			}
-
-			const dotGit = join(project, ".git");
-			const rules: PathRule[] = now.linked ? [{ path: dotGit, mode: "read", locked: true }] : [];
-			if (same(pinned, now)) return [...rules, { path: commonDir, mode }, ...locks(commonDir, "read")];
-
-			for (const path of new Set([commonDir, now.commonDir])) {
-				if (now.linked && path === dotGit) continue;
-				const deny = ifExists({ path, mode: "deny" });
-				if (!deny.length) continue;
-				rules.push(...deny);
-				if (lstatSync(path).isDirectory())
-					rules.push(...locks(path, path === approvedMove?.commonDir ? "read" : "deny"));
-			}
+			const now = locate(project);
+			if (now.gitDir !== gitDir || now.commonDir !== commonDir)
+				throw new Error(`Git metadata for ${project} changed. Verify the checkout and rebuild the policy.`);
+			const rules: PathRule[] = [{ path: commonDir, mode }, ...locks(commonDir)];
+			if (now.linked) rules.push({ path: join(project, ".git"), mode: "read", locked: true });
 			return rules;
 		},
-		moved() {
-			const now = current();
-			return same(pinned, now) ? undefined : { gitDir: now.gitDir, commonDir: now.commonDir };
-		},
 	};
-}
-
-function same(left: GitDirs, right: GitDirs): boolean {
-	return left.gitDir === right.gitDir && left.commonDir === right.commonDir;
 }
 
 function locate(project: string): Located {
@@ -121,7 +85,7 @@ function placeNamedIn(file: string, prefix = ""): string {
 	return realpathSync.native(resolve(dirname(file), named));
 }
 
-function locks(commonDir: string, mode: "read" | "deny"): PathRule[] {
+function locks(commonDir: string): PathRule[] {
 	const directories = [commonDir];
 	const worktrees = join(commonDir, "worktrees");
 	const listing = lstatSync(worktrees, { throwIfNoEntry: false });
@@ -132,6 +96,6 @@ function locks(commonDir: string, mode: "read" | "deny"): PathRule[] {
 		}
 	}
 	return directories.flatMap((dir) =>
-		PROTECTED.flatMap((name) => ifExists({ path: join(dir, name), mode, locked: true })),
+		PROTECTED.flatMap((name) => ifExists({ path: join(dir, name), mode: "read", locked: true })),
 	);
 }

@@ -1,6 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { RUNTIME } from "../execution/helper.ts";
+import type { Launch } from "../execution/run.ts";
 import { chooseProcMount, type PathKind, planBubblewrap, privateMounts, type ProcMount } from "./linux/bubblewrap.ts";
 import { seccompFilter } from "./linux/seccomp.ts";
 import { seatbeltProfile } from "./macos/seatbelt.ts";
@@ -12,20 +14,6 @@ import type { EffectivePolicy, Permission } from "./policy.ts";
  */
 const BUBBLEWRAP = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
 const SEATBELT = ["/usr/bin/sandbox-exec"];
-
-/**
- * The program this process runs as, which also runs the file helper inside the sandbox. It stays read-only in every
- * sandbox, so no write grant lets a command replace what a later helper would run as.
- */
-export const RUNTIME = realpathSync(process.execPath);
-
-/** A program to start directly, with no shell in between, that runs another program inside the sandbox. */
-export interface Launch {
-	file: string;
-	args: string[];
-	/** What the program reads from descriptors 3 and up, in order. */
-	inputs: Buffer[];
-}
 
 export type Backend = {
 	/** On Linux, where the sandbox's /proc comes from. */
