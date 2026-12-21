@@ -61,7 +61,11 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		symlinkSync(outside, folder);
 		expect(await engine.execute(policy, op, NO_GRANTS)).toMatchObject({
 			status: "refused",
-			reason: { code: "redirected_path", path: folder },
+			reason: {
+				code: "redirected_path",
+				path: folder,
+				message: `Path ${folder} contains a symbolic link or may have changed since review. Resolve the path and review it again.`,
+			},
 		});
 		expect(existsSync(join(project, "started"))).toBe(false);
 	});
@@ -286,6 +290,36 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		expect(readFileSync(join(shared, "note"), "utf8")).toBe("visible");
 	});
 
+	it("loads a Node script in a reopened project without listing home or reading a sibling", async () => {
+		const home = join(root, "home");
+		const cwd = join(home, "code", "project");
+		mkdirSync(cwd, { recursive: true });
+		writeFileSync(join(home, "sibling"), "secret");
+		const script = join(cwd, "app.cjs");
+		writeFileSync(script, 'process.stdout.write(require("node:fs").readFileSync("item"))');
+		writeFileSync(join(cwd, "item"), "visible");
+		const hidden: Policy = {
+			...policy,
+			paths: [
+				{ path: home, mode: "deny" },
+				{ path: cwd, mode: "write" },
+			],
+		};
+		const run = (argv: [string, ...string[]]) =>
+			engine.execute(hidden, { kind: "run", cwd, argv }, NO_GRANTS, { env: { HOME: home } });
+		expect(await run([process.execPath, script])).toMatchObject({
+			status: "completed",
+			exitCode: 0,
+			stdout: Buffer.from("visible"),
+		});
+		for (const result of [await run(["/bin/ls", "-A", home]), await run(["/bin/cat", join(home, "sibling")])]) {
+			if (result.status !== "completed") throw Error(JSON.stringify(result));
+			expect(result.exitCode).not.toBe(0);
+			expect(result.stdout.byteLength).toBe(0);
+			expect(result.stderr.byteLength).toBeGreaterThan(0);
+		}
+	});
+
 	it("retains the exact file approval when creating a new binary file", async () => {
 		const target = join(outside, "binary");
 		const content = Uint8Array.of(0, 255, 254, 0, 45, 128);
@@ -316,15 +350,84 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		expect(readFileSync(target)).toEqual(Buffer.of(13));
 	});
 
-	it("fails on missing parent directories and obsolete exclusive writes", async () => {
-		const folder = join(project, "missing");
-		const write = { kind: "write", path: join(folder, "new"), content: Buffer.from("no") } as const;
-		expect(await engine.execute(policy, write, NO_GRANTS)).toMatchObject({
-			status: "failed",
-			reason: { code: "missing_path", path: folder, causeCode: "ENOENT" },
+	it("creates missing parents only on execution under an already writable folder", async () => {
+		const folder = join(project, "new");
+		const write = { kind: "write", path: join(folder, "nested", "file"), content: Buffer.from("yes") } as const;
+		expect(await engine.checkAccess(policy, write, NO_GRANTS)).toEqual({ status: "within-policy" });
+		expect(existsSync(folder)).toBe(false);
+		expect(await engine.execute(policy, write, NO_GRANTS, { signal: AbortSignal.abort() })).toMatchObject({
+			status: "cancelled",
 		});
 		expect(existsSync(folder)).toBe(false);
-		const exclusive = { ...write, path: join(project, "existing"), exclusive: true };
+		expect(await engine.execute(policy, write, NO_GRANTS)).toMatchObject({ status: "completed", exitCode: 0 });
+		expect(readFileSync(write.path, "utf8")).toBe("yes");
+	});
+
+	it("allows concurrent writes to different files under the same new directories", async () => {
+		const paths = ["one", "two", "three"].map((name) => join(project, "new", "nested", name));
+		const results = await Promise.all(
+			paths.map((path, i) =>
+				engine.execute(policy, { kind: "write", path, content: Buffer.from(String(i)) }, NO_GRANTS),
+			),
+		);
+		for (const result of results) expect(result).toMatchObject({ status: "completed", exitCode: 0 });
+		expect(paths.map((path) => readFileSync(path, "utf8"))).toEqual(["0", "1", "2"]);
+	});
+
+	it("cannot turn an exact file approval into permission to recreate its missing parents", async () => {
+		const folder = join(outside, "missing", "nested");
+		mkdirSync(folder, { recursive: true });
+		const write = { kind: "write", path: join(folder, "new"), content: Buffer.from("no") } as const;
+		const grant = { ...NO_GRANTS, write: [write.path] };
+		expect(await engine.checkAccess(policy, write, NO_GRANTS)).toEqual({ status: "needs-grant", grant });
+		rmSync(join(outside, "missing"), { recursive: true });
+		const failed = { status: "failed", reason: { code: "missing_path", path: folder, causeCode: "ENOENT" } };
+		expect(await engine.checkAccess(policy, write, NO_GRANTS)).toMatchObject(failed);
+		expect(await engine.execute(policy, write, grant)).toMatchObject(failed);
+		expect(existsSync(join(outside, "missing"))).toBe(false);
+	});
+
+	it.each([true, false])("respects a nearer read-only folder with missing parents (locked %s)", async (locked) => {
+		const nested: Policy = {
+			...policy,
+			paths: [
+				{ path: project, mode: "write" },
+				{ path: join(project, ".host"), mode: "read", locked },
+			],
+		};
+		const folder = join(project, ".host", "missing");
+		const write = { kind: "write", path: join(folder, "new"), content: Buffer.from("no") } as const;
+		const problem = locked
+			? { status: "refused", reason: { code: "locked", path: write.path } }
+			: { status: "failed", reason: { code: "missing_path", path: folder } };
+		expect(await engine.checkAccess(nested, write, NO_GRANTS)).toMatchObject(problem);
+		expect(await engine.execute(nested, write, { ...NO_GRANTS, write: [write.path] })).toMatchObject(problem);
+		expect(existsSync(folder)).toBe(false);
+	});
+
+	it("rechecks the nearest existing ancestor before creating directories", async () => {
+		const folder = join(project, "new");
+		const write = { kind: "write", path: join(folder, "nested", "file"), content: Buffer.from("no") } as const;
+		expect(await engine.checkAccess(policy, write, NO_GRANTS)).toEqual({ status: "within-policy" });
+		symlinkSync(project, folder);
+		expect(await engine.execute(policy, write, NO_GRANTS)).toMatchObject({
+			status: "refused",
+			reason: { code: "redirected_path", path: folder },
+		});
+		expect(existsSync(join(project, "nested"))).toBe(false);
+		rmSync(folder);
+		writeFileSync(folder, "keep");
+		expect(await engine.execute(policy, write, NO_GRANTS)).toMatchObject({ status: "failed" });
+		expect(readFileSync(folder, "utf8")).toBe("keep");
+	});
+
+	it("fails on obsolete exclusive writes", async () => {
+		const exclusive = {
+			kind: "write",
+			path: join(project, "existing"),
+			content: Buffer.from("no"),
+			exclusive: true,
+		} as const;
 		writeFileSync(exclusive.path, "keep");
 		expect(await engine.execute(policy, exclusive, NO_GRANTS)).toMatchObject({
 			status: "failed",

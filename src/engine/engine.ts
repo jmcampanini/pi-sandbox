@@ -55,10 +55,16 @@ function problem(error: unknown): Problem {
 function checkPath(path: string, role: "policy" | "grant" | "file" | "directory" | "write"): string {
 	try {
 		if (role === "write" && !lstatSync(path, { throwIfNoEntry: false })) {
-			return checkPath(dirname(path), "directory");
+			let parent = dirname(path);
+			while (!lstatSync(parent, { throwIfNoEntry: false })) parent = dirname(parent);
+			return checkPath(parent, "directory");
 		}
 		if (realpathSync.native(path) !== path) {
-			throw new RefusalError({ code: "redirected_path", path, message: `Path ${path} must have links resolved.` });
+			throw new RefusalError({
+				code: "redirected_path",
+				path,
+				message: `Path ${path} contains a symbolic link or may have changed since review. Resolve the path and review it again.`,
+			});
 		}
 		if (role === "directory" && !statSync(path).isDirectory()) {
 			throw new OperationError({ code: "invalid_operation", path, message: `${path} is not a directory.` });
@@ -153,6 +159,7 @@ function plan(backend: Backend, policy: Policy, operation: Operation, requested:
 
 	let argv: string[];
 	let grant: Grant;
+	let createFrom: string | undefined;
 	if (operation.kind === "run") {
 		checkArgv(operation.argv);
 		checkAbsolute(operation.cwd, "invalid_operation");
@@ -163,11 +170,23 @@ function plan(backend: Backend, policy: Policy, operation: Operation, requested:
 	} else {
 		const target = fileTarget(operation, requested);
 		checkProgram(RUNTIME, base);
-		argv = helperProgram(operation.kind, operation.path);
-		grant = { ...NO_GRANTS, [operation.kind === "read" ? "read" : "write"]: [target] };
+		if (operation.kind === "write" && target !== operation.path && target !== dirname(operation.path)) {
+			createFrom = target;
+		}
+		argv = helperProgram(operation.kind, operation.path, createFrom);
+		grant = { ...NO_GRANTS, [operation.kind === "read" ? "read" : "write"]: [createFrom ? operation.path : target] };
 	}
 
 	const { effective, additional } = applyGrant(policy, base, grant, backend.privateMounts);
+	if (operation.kind === "write" && createFrom && additional.write.length > 0) {
+		const path = dirname(operation.path);
+		throw new OperationError({
+			code: "missing_path",
+			causeCode: "ENOENT",
+			path,
+			message: `Parent directory ${path} is missing and cannot be created under the current policy.`,
+		});
+	}
 	if (hasGrant(additional)) backend.launch(argv, base);
 	const launch = backend.launch(argv, effective);
 	for (const path of grant.write) {

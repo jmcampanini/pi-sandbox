@@ -71,8 +71,27 @@ describe("seatbeltProfile", () => {
 			'(deny file-write* (subpath "/Users/me/.ssh/config"))',
 			'(allow file-read* (subpath "/Users/me/.ssh/known_hosts"))',
 			'(allow file-write* (subpath "/Users/me/.ssh/known_hosts"))',
+			'(allow file-read-metadata (literal "/Users/me/.ssh"))',
 			'(deny file-write* (subpath "/repo/tools/node"))',
 			'(deny file-write-unlink (literal "/Users/me") (literal "/Users") (literal "/Users/me/.ssh") (literal "/repo/tools") (literal "/repo"))',
+		]);
+	});
+
+	it("allows metadata only at hidden ancestors of visible paths", () => {
+		const profile = seatbeltProfile(
+			{
+				...CLOSED,
+				permissions: [
+					{ path: "/home", mode: "deny" },
+					{ path: "/home/code/project", mode: "write" },
+					{ path: "/home/docs/note", mode: "read" },
+					{ path: "/home/hidden/data", mode: "deny" },
+				],
+			},
+			[],
+		);
+		expect(profile.split("\n").filter((line) => line.includes("file-read-metadata"))).toEqual([
+			'(allow file-read-metadata (literal "/home/docs") (literal "/home") (literal "/home/code"))',
 		]);
 	});
 

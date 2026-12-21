@@ -1,5 +1,6 @@
 export { checkAccess, execute } from "./calls.ts";
-export { absolutePath, pinPath, redirected, replaceableLink, type PinnedPath, type Place } from "./paths.ts";
+export { gitWorktree, type GitDirs, type GitWorktree } from "./git.ts";
+export { absolutePath, ifExists, pinPath, redirected, replaceableLink, type PinnedPath, type Place } from "./paths.ts";
 export { blockHint } from "./hint.ts";
 export * from "./pipeline/index.ts";
 export {

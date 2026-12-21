@@ -1,11 +1,11 @@
-import { NO_GRANTS, type Policy } from "../../engine/index.ts";
+import { type Grant, NO_GRANTS, type Policy } from "../../engine/index.ts";
 import { sandbox } from "./sandbox.ts";
 import { describe, expect, it } from "vitest";
 import {
 	type Answer,
-	type Ask,
 	type Json,
 	type Outcome,
+	type RequestApproval,
 	type ReviewContext,
 	type ReviewRequest,
 	resume,
@@ -21,7 +21,7 @@ const REQUEST: ReviewRequest = {
 };
 const POLICY: Policy = { network: false, unixSockets: false, paths: [] };
 const CONTEXT: ReviewContext = { policy: POLICY };
-type Reply = Outcome | Ask;
+type Reply = Outcome | RequestApproval;
 
 function stage(
 	id: string,
@@ -49,34 +49,26 @@ const fails = (): Reply => {
 	throw new Error("model timed out");
 };
 
-const QUESTION = {
-	prompt: "Run this command?",
-	choices: [
-		{ id: "yes", label: "Yes" },
-		{ id: "no", label: "No" },
-	],
-};
-
-/** A stage that asks, then approves a yes, passes when nobody answered, and denies anything else. */
+/** A stage that requests approval, then approves an approval, passes when unanswered, and denies a denial. */
 const asker = (id: string, options: Partial<Stage> = {}) =>
 	stage(
 		id,
 		(answer) => {
-			if (answer === undefined) return { outcome: "ask", question: QUESTION };
+			if (answer === undefined) return { outcome: "request-approval" };
 			if ("unanswered" in answer) return { outcome: "pass", reason: "Nobody could be asked." };
-			return answer.choice === "yes"
-				? { outcome: "approve", access: NO_GRANTS, reason: "the user said yes" }
-				: { outcome: "deny", reason: answer.text ?? "the user said no" };
+			return answer.choice === "approve"
+				? { outcome: "approve", access: NO_GRANTS, reason: "the user approved" }
+				: { outcome: "deny", reason: answer.text ?? "the user denied" };
 		},
 		options,
 	);
 
-it("rejects ambiguous stage IDs before asking or delivering a saved answer", async () => {
+it("rejects ambiguous stage IDs before requesting approval or delivering a saved answer", async () => {
 	const first = asker("reviewer");
 	const other = asker("reviewer");
 	const pending = await waitingAt([first]);
 	await expect(review(REQUEST, [first, other], CONTEXT)).rejects.toThrow("unique ID");
-	await expect(resume(pending, { choice: "yes" }, [other, first], CONTEXT)).rejects.toThrow("unique ID");
+	await expect(resume(pending, { choice: "approve" }, [other, first], CONTEXT)).rejects.toThrow("unique ID");
 	expect(first.saw).toHaveLength(1);
 	expect(other.saw).toHaveLength(0);
 });
@@ -101,29 +93,36 @@ describe("review", () => {
 	it("rejects malformed and contradictory answers before invoking the reviewer", async () => {
 		const human = asker("human");
 		const pending = await waitingAt([human]);
-		for (const bad of [null, "yes", { choice: "yes", unanswered: "nobody" }, { choice: "no", text: 5 }] as unknown[]) {
-			await expect(resume(pending, bad as Answer, [human], CONTEXT)).rejects.toThrow(/answer/);
+		for (const bad of [
+			null,
+			"approve",
+			[],
+			{},
+			{ text: "maybe" },
+			{ choice: "yes" },
+			{ choice: "approve", text: "go on" },
+			{ choice: "approve", unanswered: "nobody" },
+			{ choice: "deny", text: 5 },
+			{ choice: "deny", text: undefined },
+			{ choice: "deny", keep: true },
+			{ unanswered: "later" },
+			{ unanswered: "dismissed", text: "not now" },
+		] as unknown[]) {
+			await expect(resume(pending, bad as Answer, [human], CONTEXT)).rejects.toThrow("Invalid review: answer");
 		}
 		expect(human.answers).toEqual([undefined]);
 	});
 
-	it("never passes an unlisted or missing choice to the reviewer", async () => {
+	it.each<Answer>([
+		{ choice: "approve" },
+		{ choice: "deny" },
+		{ choice: "deny", text: "not now" },
+		{ unanswered: "dismissed" },
+		{ unanswered: "nobody" },
+	])("gives the answer %j to the stage that requested approval", async (answer) => {
 		const human = asker("human");
-		const waiting = await waitingAt([human]);
-		for (const answer of [{ choice: "typo" }, {}, { text: "maybe" }]) {
-			await expect(resume(waiting, answer, [human], CONTEXT)).rejects.toThrow("choices offered");
-		}
-		expect(human.answers).toEqual([undefined]);
-	});
-
-	it("accepts text for questions without choices", async () => {
-		const text = stage("text", (answer) =>
-			answer === undefined ? { outcome: "ask", question: { prompt: "Why?", choices: [] } } : { outcome: "pass" },
-		);
-		const pending = await waitingAt([text]);
-		await expect(resume(pending, { choice: "approve" }, [text], CONTEXT)).rejects.toThrow("text answer");
-		await resume(pending, { text: "details" }, [text], CONTEXT);
-		expect(text.answers).toEqual([undefined, { text: "details" }]);
+		await resume(await waitingAt([human]), answer, [human], CONTEXT);
+		expect(human.answers).toEqual([undefined, answer]);
 	});
 
 	it("skips completed stages even when their order changes after a pause", async () => {
@@ -298,8 +297,8 @@ describe("review", () => {
 	});
 });
 
-describe("a review that stops at a question", () => {
-	it("waits at the stage that asks, having run the stages before it and none after", async () => {
+describe("a review that stops to request approval", () => {
+	it("waits at the stage that requests approval, having run the stages before it and none after", async () => {
 		const before = stage("rules", { outcome: "pass", data: "no rule matched" });
 		const after = stage("model", { outcome: "deny", reason: "never reached" });
 
@@ -310,7 +309,6 @@ describe("a review that stops at a question", () => {
 			steps: [{ stage: "rules", outcome: { outcome: "pass", data: "no rule matched" } }],
 			status: "waiting",
 			stage: "human",
-			question: QUESTION,
 		});
 		expect(after.saw).toEqual([]);
 	});
@@ -321,11 +319,11 @@ describe("a review that stops at a question", () => {
 		const after = stage("model", { outcome: "deny", reason: "never reached" });
 		const stages = [before, human, after];
 
-		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages, CONTEXT);
+		const reviewed = await resume(await waitingAt(stages), { choice: "approve" }, stages, CONTEXT);
 
-		expect(reviewed).toMatchObject({ status: "approved", by: "human", access: NO_GRANTS, reason: "the user said yes" });
+		expect(reviewed).toMatchObject({ status: "approved", by: "human", access: NO_GRANTS, reason: "the user approved" });
 		expect(reviewed.steps.map((step) => step.stage)).toEqual(["rules", "human"]);
-		expect(human.answers).toEqual([undefined, { choice: "yes" }]);
+		expect(human.answers).toEqual([undefined, { choice: "approve" }]);
 		expect(before.saw).toHaveLength(1);
 		expect(after.saw).toEqual([]);
 	});
@@ -338,14 +336,14 @@ describe("a review that stops at a question", () => {
 			advisory: false,
 			review: (_request, _steps, { policy }, answer) => {
 				policies.push(policy);
-				return answer === undefined ? { outcome: "ask", question: QUESTION } : { outcome: "pass" };
+				return answer === undefined ? { outcome: "request-approval" } : { outcome: "pass" };
 			},
 		};
 		const later: Policy = { ...POLICY, network: true };
 
 		const waiting = await review(REQUEST, [human], CONTEXT);
 		if (waiting.status !== "waiting") throw new Error(waiting.status);
-		await resume(waiting, { choice: "yes" }, [human], { policy: later });
+		await resume(waiting, { choice: "approve" }, [human], { policy: later });
 
 		expect(policies).toEqual([POLICY, later]);
 	});
@@ -364,7 +362,7 @@ describe("a review that stops at a question", () => {
 		const stages = [stage("rules", { outcome: "pass", data: { matched: [] } }), asker("human")];
 		const stored = JSON.stringify(await waitingAt(stages));
 
-		const reviewed = await resume(JSON.parse(stored) as Waiting, { choice: "no", text: "not now" }, stages, CONTEXT);
+		const reviewed = await resume(JSON.parse(stored) as Waiting, { choice: "deny", text: "not now" }, stages, CONTEXT);
 
 		expect(reviewed).toEqual({
 			request: REQUEST,
@@ -382,7 +380,7 @@ describe("a review that stops at a question", () => {
 		const after = stage("model", { outcome: "deny", reason: "too risky" });
 		const stages = [asker("human", { advisory: true }), after];
 
-		const reviewed = await resume(await waitingAt(stages), { choice: "yes" }, stages, CONTEXT);
+		const reviewed = await resume(await waitingAt(stages), { choice: "approve" }, stages, CONTEXT);
 
 		expect(reviewed.steps[0]).toMatchObject({ stage: "human", outcome: { outcome: "approve" }, advisory: true });
 		expect(reviewed).toMatchObject({ status: "denied", by: "model" });
@@ -391,21 +389,21 @@ describe("a review that stops at a question", () => {
 	it("rejects a missing waiting stage without replaying any stage", async () => {
 		const waiting = await waitingAt([stage("rules", { outcome: "pass" }), asker("human")]);
 		const rules = stage("rules", { outcome: "pass" });
-		await expect(resume(waiting, { choice: "yes" }, [rules], CONTEXT)).rejects.toThrow(
+		await expect(resume(waiting, { choice: "approve" }, [rules], CONTEXT)).rejects.toThrow(
 			"Cannot resume review because stage human is missing.",
 		);
 		expect(rules.saw).toEqual([]);
 	});
 });
 
-it.each([
+it.each<["edit" | "read" | "write", Grant]>([
 	["edit", { network: false, unixSockets: true, read: [], write: ["/file"] }],
 	["edit", { network: false, unixSockets: false, read: ["/file"], write: [] }],
 	["read", { network: true, unixSockets: false, read: ["/file"], write: [] }],
 	["read", { network: false, unixSockets: false, read: [], write: ["/file"] }],
 	["write", { network: false, unixSockets: false, read: [], write: ["/other"] }],
 	["write", { network: false, unixSockets: false, read: ["/other"], write: ["/file"] }],
-] as const)("rejects a mismatched %s escalation before asking a reviewer", async (kind, access) => {
+])("rejects a mismatched %s escalation before asking a reviewer", async (kind, access) => {
 	const human = asker("human");
 	const request: ReviewRequest = {
 		action:

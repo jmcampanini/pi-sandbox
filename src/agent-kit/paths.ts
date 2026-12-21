@@ -1,5 +1,7 @@
 import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import type { PathRule } from "../engine/index.ts";
+
 /** A path somebody named, and the place it led to when it was resolved. */
 export interface PinnedPath {
 	/** The path as it was named, made absolute, with its links left in. */
@@ -78,6 +80,31 @@ function ownedOrWritable(folder: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+const MODES = ["deny", "read", "write"];
+
+/**
+ * A rule for a path that may not be there, looked at again on every call: the rule at the place its path leads to,
+ * or no rule when nothing is at the path. Nothing else is skipped. A malformed rule, a path below a file, a path
+ * that cannot be looked at, and a path through a link that is broken or that a command could replace all throw,
+ * whatever the mode, because a rule that followed such a link would move with it.
+ */
+export function ifExists(rule: PathRule): PathRule[] {
+	if (typeof rule !== "object" || rule === null) throw new Error("Expected a path rule.");
+	const { path, mode, locked } = rule;
+	if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0") || resolve(path) !== path)
+		throw new Error(`Expected a normalized absolute path, got ${String(path)}`);
+	if (!MODES.includes(mode) || (locked !== undefined && typeof locked !== "boolean") || (mode === "write" && locked))
+		throw new Error(`Invalid path rule for ${path}.`);
+	const link = replaceableLink(path);
+	if (link !== undefined)
+		throw new Error(`${path} leads through ${link}, a link a command could replace. Name the place it leads to.`);
+
+	let existing = path;
+	while (lstatSync(existing, { throwIfNoEntry: false }) === undefined) existing = dirname(existing);
+	const target = realpathSync.native(existing);
+	return existing === path ? [{ ...rule, path: target }] : [];
 }
 
 export function absolutePath(path: string, where: Place): string {

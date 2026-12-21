@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
 	createRegistry,
@@ -15,6 +16,7 @@ import { obj, oneOf } from "@earendil-works/pi-schema";
 import {
 	APPROVE,
 	DENY,
+	NO_GRANTS,
 	checkAccess,
 	execute,
 	human,
@@ -23,6 +25,7 @@ import {
 	review,
 	sandbox,
 	type Policy,
+	type ReviewRequest,
 	type Waiting,
 } from "@jmcampanini/pi-sandbox/agent-kit";
 import { expect, test } from "vitest";
@@ -33,16 +36,16 @@ type Checkpoint = { phase: "ask" } | { phase: "resume"; record: Waiting };
 
 async function open(directory: string, policy: Policy) {
 	const stages = [sandbox(), human()];
-	const save = defineTask<string, Checkpoint, string>({
+	const save = defineTask<ReviewRequest, Checkpoint, string>({
 		name: "save",
 		version: 1,
 		initial: () => ({ phase: "ask" }),
 		phases: {
 			async ask(task, runtime, context) {
-				const action = { kind: "write", path: task.input, content: "approved" } as const;
-				const check = await checkAccess(policy, action);
+				const { action, access } = task.input;
+				const check = await checkAccess(policy, action, access);
 				if (check.status !== "needs-grant") throw new Error(check.status);
-				const record = await review({ action, access: check.grant }, stages, { policy });
+				const record = await review({ ...task.input, access: check.grant }, stages, { policy });
 				if (record.status !== "waiting") throw new Error(record.status);
 				return runtime.commit(
 					() => ({
@@ -93,7 +96,14 @@ test.skipIf(!engine)(
 				[note, "completed"],
 				[locked, "locked"],
 			] as const) {
-				const id = await root.commit((tx) => tx.createTask(save, path, { ownership: { kind: "conversation" } }), ctx);
+				const request: ReviewRequest = {
+					action: { kind: "write", path, content: "approved" },
+					access: { ...NO_GRANTS, write: [path] },
+				};
+				const id = await root.commit(
+					(tx) => tx.createTask(save, request satisfies JsonValue, { ownership: { kind: "conversation" } }),
+					ctx,
+				);
 				await expect.poll(async () => (await harness.getTask(id, ctx))?.state).toMatchObject({ status: "sleeping" });
 				pending.set(id, expected);
 			}
