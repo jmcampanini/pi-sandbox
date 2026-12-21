@@ -1,4 +1,4 @@
-import type { Diagnostic, ExecutionResult as Result, Failed, RedirectedPath } from "../execution/operations.ts";
+import type { Diagnostic, ExecutionResult as Result, Failed } from "../execution/operations.ts";
 import type { Grant } from "./policy.ts";
 
 export type Refusal = Diagnostic & {
@@ -9,7 +9,7 @@ export type Refusal = Diagnostic & {
 		| "unsupported_policy"
 		| "invalid_grant"
 		| "denied_path"
-		| RedirectedPath["code"]
+		| "redirected_path"
 		| "locked";
 };
 

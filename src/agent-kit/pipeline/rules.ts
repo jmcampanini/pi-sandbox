@@ -44,7 +44,10 @@ export function reviewWithRules(
 	const reason = `matches ${approving.length === 1 ? "rule" : "rules"} ${approving.map(name).join(", ")}`;
 	const grants = approving.flatMap(({ access }) => (access.mode === "sandbox" ? [access.grant] : []));
 
-	if (!grants.length) return helpers ? { outcome: "pass" } : { outcome: "approve", access: { mode: "host" }, reason };
+	if (!grants.length) {
+		if (helpers) return { outcome: "pass" };
+		return { outcome: "approve", access: { mode: "host" }, reason };
+	}
 	if (grants.length !== approving.length || requested.mode === "host") return { outcome: "pass" };
 	const grant = grants.reduce((left, right) => intersectAccess(left, right, paths));
 	if (!covers(grant, requested.grant, paths)) return { outcome: "pass" };

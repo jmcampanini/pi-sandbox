@@ -106,7 +106,7 @@ function checkArgv(argv: readonly string[]): void {
 
 interface Prepared {
 	argv: [string, ...string[]];
-	program?: string;
+	program?: string | undefined;
 	target: string;
 	createFrom?: string | undefined;
 }
@@ -122,7 +122,7 @@ export function prepareOperation(operation: Operation): Prepared {
 		return {
 			argv: [...operation.argv],
 			target,
-			...(program.includes("/") ? { program: checkProgram(resolve(operation.cwd, program)) } : {}),
+			program: program.includes("/") ? checkProgram(resolve(operation.cwd, program)) : undefined,
 		};
 	}
 	const target = fileTarget(operation);
