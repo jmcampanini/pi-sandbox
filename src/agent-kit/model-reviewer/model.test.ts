@@ -1,4 +1,3 @@
-import { NO_GRANTS } from "../../engine/index.ts";
 import { describe, expect, it } from "vitest";
 import type { EvidenceEntry } from "./evidence.ts";
 import { EDIT, ESCALATED, PLAIN } from "../pipeline/fixtures.ts";
@@ -54,9 +53,9 @@ describe("the model stage", () => {
 	});
 
 	it("approves a command nobody escalated to run in the sandbox", async () => {
-		const { stage } = reviewer([JSON.stringify(ALLOW)]);
+		const { stage } = reviewer([JSON.stringify({ ...ALLOW, rationale: 'Requested task: print "status: ok".' })]);
 
-		expect(await stage.review(PLAIN, [])).toMatchObject({ outcome: "approve", access: NO_GRANTS });
+		expect(await stage.review(PLAIN, [])).toMatchObject({ outcome: "approve", access: PLAIN.access });
 	});
 
 	it("denies with the model's rationale as the reason", async () => {
@@ -66,7 +65,7 @@ describe("the model stage", () => {
 			outcome: "deny",
 			rationale: "The command uploads credentials to a host the user never named.",
 		};
-		const { stage } = reviewer([`Here is my verdict:\n${JSON.stringify(deny)}`]);
+		const { stage } = reviewer([JSON.stringify(deny)]);
 
 		expect(await stage.review(ESCALATED, [])).toEqual({
 			outcome: "deny",
@@ -162,12 +161,15 @@ describe("the model stage", () => {
 				"Planned action JSON:",
 				"{",
 				'  "access": {',
-				'    "network": true,',
-				'    "unixSockets": false,',
-				'    "write": [',
-				'      "~/.npm"',
-				"    ],",
-				'    "read": []',
+				'    "mode": "sandbox",',
+				'    "grant": {',
+				'      "network": true,',
+				'      "unixSockets": false,',
+				'      "write": [',
+				'        "~/.npm"',
+				"      ],",
+				'      "read": []',
+				"    }",
 				"  },",
 				'  "agent_reason": "needs the registry",',
 				'  "command": "npm install",',
@@ -224,40 +226,59 @@ describe("the model stage", () => {
 
 	it.each([
 		["nothing", ""],
+		["words that are no JSON", "allow"],
+		["a verdict after other words", `Here is my verdict:\n${JSON.stringify(ALLOW)}`],
+		["a verdict before other words", `${JSON.stringify(ALLOW)}\nThe command is routine.`],
+		["a verdict in a code fence", `\`\`\`json\n${JSON.stringify(ALLOW)}\n\`\`\``],
+		["a verdict inside a list", JSON.stringify([ALLOW])],
+		["a verdict with a field of its own", JSON.stringify({ ...ALLOW, confidence: "high" })],
+		[
+			"conflicting outcomes",
+			'{"outcome":"deny","risk_level":"low","user_authorization":"high","rationale":"Routine report.","outcome":"allow"}',
+		],
 		["a verdict with no rationale", JSON.stringify({ ...ALLOW, rationale: undefined })],
 		["an empty rationale", JSON.stringify({ ...ALLOW, rationale: " " })],
 		["the short form the model was trained on", '{"outcome":"allow"}'],
 		["a risk level that does not exist", JSON.stringify({ ...ALLOW, risk_level: "none" })],
+		["an authorization that does not exist", JSON.stringify({ ...ALLOW, user_authorization: "full" })],
 		["an outcome that does not exist", JSON.stringify({ ...ALLOW, outcome: "approve" })],
-	])("asks again when the model answers with %s", async (_what, answer) => {
+	])("fails without asking again when the model answers with %s", async (_what, answer) => {
 		const { stage, sent } = reviewer([answer, JSON.stringify(ALLOW)]);
 
-		expect(await stage.review(ESCALATED, [])).toMatchObject({ outcome: "approve" });
-		expect(sent).toHaveLength(2);
-		expect(sent[1]).toEqual(sent[0]);
+		await expect(stage.review(ESCALATED, [])).rejects.toThrow(
+			"the reviewer gave no verdict: its answer was not a verdict:",
+		);
+		expect(sent).toHaveLength(1);
 	});
 
-	it("gives up after three tries and says how the last one failed", async () => {
+	it("fails without asking again when the provider fails, and says how", async () => {
 		const fails = () => {
 			throw new Error("503 overloaded");
 		};
-		const { stage, sent } = reviewer(["not a verdict", fails, fails]);
+		const { stage, sent } = reviewer([fails, JSON.stringify(ALLOW)]);
 
-		await expect(stage.review(ESCALATED, [])).rejects.toThrow(
-			"the reviewer gave no verdict in 3 tries. The last one failed: 503 overloaded",
-		);
-		expect(sent).toHaveLength(3);
+		await expect(stage.review(ESCALATED, [])).rejects.toThrow("the reviewer gave no verdict: 503 overloaded");
+		expect(sent).toHaveLength(1);
 	});
 
 	it("quotes the start of an answer that was not a verdict", async () => {
-		const { stage } = reviewer(["no", "no", "  still no  "]);
+		const { stage } = reviewer(["  still no  "]);
 
 		await expect(stage.review(ESCALATED, [])).rejects.toThrow(
-			"the reviewer gave no verdict in 3 tries. The last one failed: its answer was not a verdict: still no",
+			"the reviewer gave no verdict: its answer was not a verdict: still no",
 		);
 	});
 
-	it("asks nothing more once the call is cancelled", async () => {
+	it("asks nothing when the call was cancelled before the review", async () => {
+		const cancel = new AbortController();
+		cancel.abort();
+		const { stage, sent } = reviewer([JSON.stringify(ALLOW)], { cancelled: cancel.signal });
+
+		await expect(stage.review(ESCALATED, [])).rejects.toThrow("the review was cancelled");
+		expect(sent).toEqual([]);
+	});
+
+	it("reports a call cancelled while the model was asked as cancelled, whatever the provider threw", async () => {
 		const cancel = new AbortController();
 		const { stage, sent } = reviewer(
 			[
@@ -302,12 +323,15 @@ describe("the model stage", () => {
 				"Planned action JSON:",
 				"{",
 				'  "access": {',
-				'    "network": false,',
-				'    "unixSockets": false,',
-				'    "write": [',
-				'      "/repo/vendor/retry.js"',
-				"    ],",
-				'    "read": []',
+				'    "mode": "sandbox",',
+				'    "grant": {',
+				'      "network": false,',
+				'      "unixSockets": false,',
+				'      "write": [',
+				'        "/repo/vendor/retry.js"',
+				"      ],",
+				'      "read": []',
+				"    }",
 				"  },",
 				'  "tool": "edit",',
 				'  "path": "/repo/vendor/retry.js",',
@@ -324,15 +348,49 @@ describe("the model stage", () => {
 		);
 		expect(outcome).toMatchObject({
 			outcome: "approve",
-			access: { network: false, unixSockets: false, write: ["/repo/vendor/retry.js"], read: [] },
+			access: {
+				mode: "sandbox",
+				grant: { network: false, unixSockets: false, write: ["/repo/vendor/retry.js"], read: [] },
+			},
 		});
+	});
+
+	it.each<ReviewRequest["action"]>([PLAIN.action, EDIT.action, { kind: "read", path: "/etc/hosts" }])(
+		"shows the model that a $kind asks for the host, and approves the host and no grant",
+		async (action) => {
+			const { stage, sent } = reviewer([JSON.stringify(ALLOW)]);
+
+			const outcome = await stage.review({ action, access: { mode: "host" }, reason: "needs the daemon" }, []);
+
+			const { system, userMessageParts: parts } = sent[0]!;
+			expect(parts.at(-1)).toContain(
+				["{", '  "access": {', '    "mode": "host"', "  },", '  "agent_reason": "needs the daemon",'].join("\n"),
+			);
+			expect(system).toContain(
+				"With `mode` `host`, the action runs directly as the host operating system user, outside the sandbox. Nothing of the current sandbox policy is enforced for it: not its locked restrictions, not its filesystem limits, and not its network limits.",
+			);
+			expect(system).toContain("The action can reach only what the current sandbox policy and that grant allow.");
+			expect(outcome).toEqual({
+				outcome: "approve",
+				access: { mode: "host" },
+				reason: ALLOW.rationale,
+				data: ALLOW,
+			});
+		},
+	);
+
+	it("denies a host request the model allows at a risk the thresholds forbid", async () => {
+		const verdict: Verdict = { ...ALLOW, risk_level: "high", user_authorization: "low" };
+		const { stage } = reviewer([JSON.stringify(verdict)]);
+
+		expect(await stage.review({ ...PLAIN, access: { mode: "host" } }, [])).toMatchObject({ outcome: "deny" });
 	});
 
 	it("shows an empty write to the model", async () => {
 		const { stage, sent } = reviewer([JSON.stringify(ALLOW)]);
 		await stage.review({ ...PLAIN, action: { kind: "write", path: "/file", content: "" } }, []);
 		expect(sent[0]!.userMessageParts.at(-1)).toContain(
-			JSON.stringify({ access: NO_GRANTS, tool: "write", path: "/file", content: "" }, null, 2),
+			JSON.stringify({ access: PLAIN.access, tool: "write", path: "/file", content: "" }, null, 2),
 		);
 	});
 

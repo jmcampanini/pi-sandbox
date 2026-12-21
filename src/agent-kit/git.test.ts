@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
 import {
-	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -17,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createEngine, NO_GRANTS, type Grant, type PathRule, type Policy } from "../engine/index.ts";
 import { checkAccess, execute } from "./calls.ts";
 import { gitWorktree, type GitDirs } from "./git.ts";
-import { type Action, type Approved, human, parseReview, resume, review, sandbox } from "./pipeline/index.ts";
+import { type Action, type Approved } from "./pipeline/index.ts";
 
 /** Git with nothing of this machine's or this user's configuration, so a fixture is the same everywhere. */
 const GIT_ENV = {
@@ -45,36 +44,16 @@ function addWorktree(checkout: string, branch: string): void {
 	git(repo, "worktree", "add", "--quiet", "-b", branch, checkout);
 }
 
-/** Points `linked` at a copy of `repo`, as when the directory it shares has moved, and gives the copy. */
-function repointAtCopy(): string {
-	const second = join(root, "second");
-	cpSync(repo, second, { recursive: true });
-	writeFileSync(join(linked, ".git"), `gitdir: ${join(second, ".git/worktrees/linked")}\n`);
-	return second;
-}
-
 const sorted = (rules: PathRule[]) => rules.toSorted((a, b) => (a.path < b.path ? -1 : 1));
 const locked = (path: string): PathRule => ({ path, mode: "read", locked: true });
-const hidden = (path: string): PathRule => ({ path, mode: "deny", locked: true });
-
-function pointers(project: string, rule: typeof locked, name = "linked") {
-	const directory = join(project, ".git/worktrees", name);
-	return [rule(join(directory, "commondir")), rule(join(directory, "gitdir"))];
-}
-
-/** Hide the Git directory, its config and hooks, and each named worktree's pointers. */
-function denied(project: string, ...worktrees: string[]): PathRule[] {
-	return [
-		{ path: join(project, ".git"), mode: "deny" },
-		hidden(join(project, ".git/config")),
-		hidden(join(project, ".git/hooks")),
-		...worktrees.flatMap((name) => pointers(project, hidden, name)),
-	];
+function pointers(project: string) {
+	const directory = join(project, ".git/worktrees/linked");
+	return [locked(join(directory, "commondir")), locked(join(directory, "gitdir"))];
 }
 
 /** The Git directories of a checkout linked to `project`. */
-function linkedDirs(project: string, name = "linked"): GitDirs {
-	return { gitDir: join(project, ".git/worktrees", name), commonDir: join(project, ".git") };
+function linkedDirs(project: string): GitDirs {
+	return { gitDir: join(project, ".git/worktrees/linked"), commonDir: join(project, ".git") };
 }
 
 let root: string;
@@ -106,9 +85,8 @@ describe("a pinned checkout", () => {
 				{ path: join(repo, ".git"), mode },
 				locked(join(repo, ".git/config")),
 				locked(join(repo, ".git/hooks")),
-				...pointers(repo, locked),
+				...pointers(repo),
 			]);
-			expect(checkout.moved()).toBeUndefined();
 		},
 	);
 
@@ -129,7 +107,6 @@ describe("a pinned checkout", () => {
 			locked(join(repo, ".git/worktrees/linked/config.worktree")),
 			locked(join(repo, ".git/worktrees/linked/gitdir")),
 		]);
-		expect(checkout.moved()).toBeUndefined();
 	});
 
 	it("locks existing per-worktree configuration even from another checkout", () => {
@@ -157,7 +134,7 @@ describe("a pinned checkout", () => {
 			{ path: join(repo, ".git"), mode: "write" },
 			locked(join(repo, ".git/config")),
 			locked(join(repo, ".git/config.worktree")),
-			...pointers(repo, locked),
+			...pointers(repo),
 		]);
 	});
 
@@ -264,90 +241,33 @@ describe("a pinned checkout", () => {
 		);
 	});
 
-	it("builds no rules and reports no move once its files stop agreeing", () => {
+	it("builds no rules once its files stop agreeing", () => {
 		const checkout = gitWorktree(linked);
 		mkdirSync(join(root, "elsewhere"));
 		writeFileSync(join(root, "elsewhere/.git"), "");
 		writeFileSync(join(repo, ".git/worktrees/linked/gitdir"), `${join(root, "elsewhere/.git")}\n`);
 
 		expect(() => checkout.rules({ mode: "write" })).toThrow("belongs to another checkout");
-		expect(() => checkout.moved()).toThrow("belongs to another checkout");
 	});
 });
 
-describe("a pinned checkout that now leads elsewhere", () => {
-	it("rejects a shared directory moved inside the pinned one before emitting conflicting rules", () => {
-		const checkout = gitWorktree(linked);
-		const nested = join(repo, ".git/worktrees/nested");
-		mkdirSync(nested);
-		writeFileSync(join(nested, "config"), "");
-		const inside = join(nested, "worktrees/linked");
-		cpSync(checkout.gitDir, inside, { recursive: true });
-		writeFileSync(join(linked, ".git"), `gitdir: ${inside}\n`);
-		expect(() => checkout.moved()).toThrow(/overlap/);
-		expect(() => checkout.rules({ mode: "write" })).toThrow(/overlap/);
-	});
+it("refuses a different Git directory even when the shared directory stays the same", () => {
+	const checkout = gitWorktree(linked);
+	addWorktree(join(root, "other"), "other");
+	writeFileSync(join(linked, ".git"), `gitdir: ${join(repo, ".git/worktrees/other")}\n`);
+	writeFileSync(join(repo, ".git/worktrees/other/gitdir"), `${join(linked, ".git")}\n`);
+	expect(() => checkout.rules({ mode: "write" })).toThrow(/changed/);
+});
 
-	it("denies the shared directory once when only the checkout's own Git directory changed", () => {
-		addWorktree(join(root, "other"), "other");
-		const checkout = gitWorktree(linked);
-		writeFileSync(join(linked, ".git"), `gitdir: ${join(repo, ".git/worktrees/other")}\n`);
-		writeFileSync(join(repo, ".git/worktrees/other/gitdir"), `${join(linked, ".git")}\n`);
-
-		expect(checkout.moved()).toEqual(linkedDirs(repo, "other"));
-		expect(sorted(checkout.rules({ mode: "write" }))).toEqual([
-			locked(join(linked, ".git")),
-			...denied(repo, "linked", "other"),
-		]);
-		expect(checkout.gitDir).toBe(join(repo, ".git/worktrees/linked"));
-	});
-
-	it("denies the pinned and the new shared directory, and keeps the locks of both", () => {
-		const checkout = gitWorktree(linked);
-		const second = repointAtCopy();
-
-		expect(checkout.moved()).toEqual(linkedDirs(second));
-		expect(sorted(checkout.rules({ mode: "write" }))).toEqual([
-			locked(join(linked, ".git")),
-			...denied(repo, "linked"),
-			...denied(second, "linked"),
-		]);
-	});
-
-	it("has nothing to say about a pinned directory that is gone, after Git repaired a moved repository", () => {
-		const checkout = gitWorktree(linked);
-		const renamed = join(root, "renamed");
-		renameSync(repo, renamed);
-		git(renamed, "worktree", "repair");
-
-		expect(checkout.moved()).toEqual(linkedDirs(renamed));
-		expect(sorted(checkout.rules({ mode: "read" }))).toEqual([
-			locked(join(linked, ".git")),
-			...denied(renamed, "linked"),
-		]);
-	});
-
-	it("locks the .git file an ordinary checkout turned into, and denies the directory it now shares", () => {
-		const plain = join(root, "plain");
-		init(plain);
-		const checkout = gitWorktree(plain);
-		rmSync(plain, { recursive: true });
-		addWorktree(plain, "plain");
-
-		expect(sorted(checkout.rules({ mode: "write" }))).toEqual([
-			locked(join(plain, ".git")),
-			...denied(repo, "linked", "plain"),
-		]);
-	});
-
-	it("denies the Git directory a linked checkout's .git file turned into, with its config and hooks locked", () => {
-		const checkout = gitWorktree(linked);
-		rmSync(linked, { recursive: true });
-		init(linked);
-
-		expect(checkout.moved()).toEqual({ gitDir: join(linked, ".git"), commonDir: join(linked, ".git") });
-		expect(sorted(checkout.rules({ mode: "write" }))).toEqual([...denied(linked), ...denied(repo, "linked")]);
-	});
+it("requires a new trusted policy after Git repairs a moved repository", () => {
+	const checkout = gitWorktree(linked);
+	const renamed = join(root, "renamed");
+	renameSync(repo, renamed);
+	git(renamed, "worktree", "repair");
+	for (const mode of ["read", "write"] as const) {
+		expect(() => checkout.rules({ mode })).toThrow(/changed/);
+		expect(gitWorktree(linked).rules({ mode })).toContainEqual({ path: join(renamed, ".git"), mode });
+	}
 });
 
 const engine = await createEngine().catch((error: unknown) => {
@@ -359,8 +279,8 @@ describe.skipIf(!engine)("Git rules in a sandbox", () => {
 	const text = (bytes: Uint8Array) => Buffer.from(bytes).toString();
 	const COMMIT = "git add item && git commit --quiet --message=second";
 
-	function approved(action: Action, { network, unixSockets, read, write }: Grant = NO_GRANTS): Approved {
-		const access = { network, unixSockets, read: [...read], write: [...write] };
+	function approved(action: Action, grant: Grant = NO_GRANTS): Approved {
+		const access = { mode: "sandbox", grant } as const;
 		return { request: { action, access }, steps: [], status: "approved", access, by: "test", reason: "test" };
 	}
 
@@ -404,60 +324,5 @@ describe.skipIf(!engine)("Git rules in a sandbox", () => {
 		expect(readFileSync(join(repo, ".git/config"), "utf8")).toBe(config);
 		expect(existsSync(join(repo, ".git/hooks/pre-commit"))).toBe(false);
 		expect(readFileSync(join(linked, ".git"), "utf8")).toBe(pointer);
-	});
-
-	it("gives a moved checkout's metadata below a writable folder to one reviewed call, and keeps locks", async () => {
-		const checkout = gitWorktree(linked);
-		const second = repointAtCopy();
-		const policy = (approvedMove?: GitDirs): Policy => ({
-			network: false,
-			unixSockets: false,
-			paths: [{ path: root, mode: "write" }, ...checkout.rules({ mode: "write", approvedMove })],
-		});
-		const config = readFileSync(join(second, ".git/config"), "utf8");
-		writeFileSync(join(linked, "item"), "new");
-
-		const moved = checkout.moved();
-		if (!moved) throw new Error("expected a moved checkout");
-		expect(() => policy({ gitDir: moved.gitDir } as GitDirs)).toThrow("both gitDir and commonDir");
-		expect(() => policy({ ...moved, gitDir: checkout.gitDir })).toThrow(/changed/);
-		for (const folder of [second, repo]) {
-			expect((await run(policy(), `cat ${folder}/.git/config`)).exitCode).not.toBe(0);
-		}
-		expect((await run(policy(), COMMIT)).exitCode).not.toBe(0);
-		await run(policy(), `echo x > ${second}/.git/written; echo x > ${repo}/.git/written`);
-		expect(existsSync(join(second, ".git/written"))).toBe(false);
-		expect(existsSync(join(repo, ".git/written"))).toBe(false);
-
-		const action: Action = { kind: "run", command: COMMIT, cwd: linked };
-		const access: Grant = { ...NO_GRANTS, write: [join(second, ".git")] };
-		expect(await checkAccess(policy(), action, access)).toEqual({ status: "needs-grant", grant: access });
-		for (const path of [join(second, ".git/config"), join(second, ".git/hooks")]) {
-			expect(await checkAccess(policy(), action, { ...NO_GRANTS, write: [path] })).toMatchObject({
-				status: "refused",
-				reason: { code: "locked", path },
-			});
-		}
-
-		const stages = [sandbox(), human()];
-		const pending = await review({ action, access }, stages, { policy: policy() });
-		const waiting = parseReview(JSON.parse(JSON.stringify(pending)));
-		if (waiting.status !== "waiting") throw new Error(`expected a waiting review, got ${waiting.status}`);
-		const grant = await resume(waiting, { choice: "approve" }, stages, { policy: policy() });
-		if (grant.status !== "approved") throw new Error(`expected an approval, got ${grant.status}`);
-
-		expect(await execute(policy(moved), grant, { env: GIT_ENV })).toMatchObject({ status: "completed", exitCode: 0 });
-		expect(git(second, "log", "--format=%s", "side")).toBe("second\nfirst\n");
-
-		await run(
-			policy(moved),
-			`echo '[core]' >> ${second}/.git/config; echo true > ${second}/.git/hooks/pre-commit`,
-			access,
-		);
-		expect(readFileSync(join(second, ".git/config"), "utf8")).toBe(config);
-		expect(existsSync(join(second, ".git/hooks/pre-commit"))).toBe(false);
-
-		expect((await run(policy(), "git status --short")).exitCode).not.toBe(0);
-		expect(checkout.moved()).toEqual(linkedDirs(second));
 	});
 });

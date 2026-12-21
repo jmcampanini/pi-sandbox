@@ -1,9 +1,9 @@
-import type { Answer, Outcome, RequestApproval, Review } from "./review.ts";
+import type { Access, Answer, Outcome, RequestApproval, Review } from "./review.ts";
 
 type Check = (value: unknown, at: string) => void;
 
 function invalid(at: string, problem: string): never {
-	const subject = at.startsWith("rules") ? "command rules" : "review";
+	const subject = at.startsWith("rules") ? "command rules" : at.startsWith("access") ? "access" : "review";
 	throw new Error(`Invalid ${subject}: ${at} ${problem}.`);
 }
 
@@ -75,6 +75,16 @@ function json(value: unknown, at: string, parents: readonly unknown[] = []): voi
 
 const grant = object({ network: boolean, unixSockets: boolean, read: list(string), write: list(string) });
 
+const access = oneOf("mode", {
+	sandbox: object({ mode: is("sandbox"), grant }),
+	host: object({ mode: is("host") }),
+});
+
+/** Access is one of the two modes in full. A bare grant, which an older release took, is neither. */
+export function checkAccessShape(value: unknown, at = "access"): asserts value is Access {
+	access(value, at);
+}
+
 const words: Check = (value, at) => {
 	list(string)(value, at);
 	if (Array.isArray(value) && !value.length) invalid(at, "must contain a command");
@@ -82,7 +92,7 @@ const words: Check = (value, at) => {
 
 const commandRules = list(
 	oneOf("outcome", {
-		approve: object({ words, outcome: is("approve"), access: grant }),
+		approve: object({ words, outcome: is("approve"), access }),
 		deny: object({ words, outcome: is("deny") }, { reason: string }),
 		helper: object({ words, outcome: is("helper") }),
 	}),
@@ -100,7 +110,7 @@ const action = oneOf("kind", {
 });
 
 const outcomes = {
-	approve: object({ outcome: is("approve"), access: grant, reason: string }, { data: json }),
+	approve: object({ outcome: is("approve"), access, reason: string }, { data: json }),
 	deny: object({ outcome: is("deny"), reason: string }, { data: json }),
 	pass: object({ outcome: is("pass") }, { reason: string, data: json }),
 };
@@ -123,12 +133,12 @@ const choice = oneOf("choice", {
 });
 
 const base = {
-	request: object({ action, access: grant }, { reason: string }),
+	request: object({ action, access }, { reason: string }),
 	steps: list(object({ stage: string, outcome }, { failed: is(true), advisory: is(true) })),
 };
 
 const review = oneOf("status", {
-	approved: object({ ...base, status: is("approved"), by: string, access: grant, reason: string }),
+	approved: object({ ...base, status: is("approved"), by: string, access, reason: string }),
 	denied: object({ ...base, status: is("denied"), by: string, reason: string }, { failed: is(true) }),
 	waiting: object({ ...base, status: is("waiting"), stage: string }),
 });
@@ -151,8 +161,9 @@ export function checkAnswer(value: Answer): void {
 
 /**
  * Reads a review back from storage. Throws unless the value is a whole review in the current shape, so a record
- * an older release stored, such as one with an exclusive write, has to be reviewed again. Storage is trusted:
- * this checks the shape, and the host decides which call a record belongs to and whether it still stands.
+ * an older release stored, such as one with an exclusive write or a bare grant, has to be reviewed again. Storage
+ * is trusted: this checks the shape, and the host decides which call a record belongs to and whether it still
+ * stands.
  */
 export function parseReview(value: unknown): Review {
 	review(value, "review");

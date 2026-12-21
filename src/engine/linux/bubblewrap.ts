@@ -90,6 +90,7 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 	args.push("--die-with-parent");
 	if (!policy.network) args.push("--unshare-net");
 
+	const hiddenDirectories: string[] = [];
 	const hide = (path: string): void => {
 		const kind = host.kindOf(path);
 		if (kind === "missing") throw new Error(`Policy path ${path} does not exist.`);
@@ -101,6 +102,7 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 			ownMounts.some((own) => own !== path && isInside(own, path)) ||
 			[...mounts].some(([inner, mount]) => mount !== "deny" && inner !== path && isInside(inner, path));
 		args.push("--perms", isEntered ? "0111" : "0000", "--tmpfs", path);
+		hiddenDirectories.push(path);
 	};
 
 	for (const { path, mount } of shallowFirst([...mounts].map(([path, mount]) => ({ path, mount })))) {
@@ -109,6 +111,7 @@ export function planBubblewrap(policy: EffectivePolicy, host: Host): string[] {
 		for (const own of ownMounts)
 			if (own !== path && isInside(own, path)) args.push(own === "/dev" ? "--dev" : "--proc", own);
 	}
+	for (const path of hiddenDirectories) args.push("--remount-ro", path);
 	return args;
 }
 

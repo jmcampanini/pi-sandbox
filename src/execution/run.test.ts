@@ -1,7 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import type { Launch } from "./backend.ts";
-import { run, RunStopped } from "./run.ts";
+import { type Launch, run, RunStopped } from "./run.ts";
 
 const sh = (script: string): Launch => ({ file: "sh", args: ["-c", script], inputs: [] });
 const collect = () => {

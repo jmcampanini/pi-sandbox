@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
-import type { Launch } from "./backend.ts";
 import { OperationError } from "./operations.ts";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -12,6 +11,13 @@ const DRAIN_AFTER_EXIT_MS = 1_000;
 
 const running = new Set<number>();
 const killRunning = (): void => running.forEach((pid) => killGroup(pid, "running"));
+
+export interface Launch {
+	file: string;
+	args: string[];
+	/** What the program reads from descriptors 3 and up, in order. */
+	inputs: Buffer[];
+}
 
 export interface RunOptions {
 	stdin?: Uint8Array | undefined;

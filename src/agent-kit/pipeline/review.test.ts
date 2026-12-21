@@ -2,6 +2,7 @@ import { type Grant, NO_GRANTS, type Policy } from "../../engine/index.ts";
 import { sandbox } from "./sandbox.ts";
 import { describe, expect, it } from "vitest";
 import {
+	type Access,
 	type Answer,
 	type Json,
 	type Outcome,
@@ -15,9 +16,11 @@ import {
 	type Waiting,
 } from "./review.ts";
 
+const SANDBOX: Access = { mode: "sandbox", grant: NO_GRANTS };
+const HOST: Access = { mode: "host" };
 const REQUEST: ReviewRequest = {
 	action: { kind: "run", command: "git push", cwd: "/repo" },
-	access: NO_GRANTS,
+	access: SANDBOX,
 };
 const POLICY: Policy = { network: false, unixSockets: false, paths: [] };
 const CONTEXT: ReviewContext = { policy: POLICY };
@@ -57,7 +60,7 @@ const asker = (id: string, options: Partial<Stage> = {}) =>
 			if (answer === undefined) return { outcome: "request-approval" };
 			if ("unanswered" in answer) return { outcome: "pass", reason: "Nobody could be asked." };
 			return answer.choice === "approve"
-				? { outcome: "approve", access: NO_GRANTS, reason: "the user approved" }
+				? { outcome: "approve", access: SANDBOX, reason: "the user approved" }
 				: { outcome: "deny", reason: answer.text ?? "the user denied" };
 		},
 		options,
@@ -162,15 +165,79 @@ describe("review", () => {
 
 	it("approves with the access the deciding stage gave, and records what that stage left", async () => {
 		const verdict = { risk_level: "low" };
-		const approval = { outcome: "approve", access: NO_GRANTS, reason: "fine", data: verdict } as const;
+		const approval = { outcome: "approve", access: SANDBOX, reason: "fine", data: verdict } as const;
 
 		expect(await review(REQUEST, [stage("model", approval)], CONTEXT)).toEqual({
 			request: REQUEST,
 			steps: [{ stage: "model", outcome: approval }],
 			status: "approved",
 			by: "model",
-			access: NO_GRANTS,
+			access: SANDBOX,
 			reason: "fine",
+		});
+	});
+
+	it.each<ReviewRequest["action"]>([
+		{ kind: "run", command: "git push", cwd: "/repo" },
+		{ kind: "read", path: "/etc/hosts" },
+		{ kind: "write", path: "/etc/hosts", content: "+" },
+		{ kind: "edit", path: "/etc/hosts", edits: [{ oldText: "a", newText: "b" }] },
+	])("reviews a host request for a $kind, which the sandbox stage never approves", async (action) => {
+		const request: ReviewRequest = { action, access: HOST };
+		const human = stage("human", { outcome: "approve", access: HOST, reason: "ok" });
+
+		const reviewed = await review(request, [sandbox(), human], CONTEXT);
+
+		expect(human.saw).toEqual([[{ stage: "sandbox", outcome: { outcome: "pass" } }]]);
+		expect(reviewed).toMatchObject({ request, status: "approved", by: "human", access: HOST });
+		expect(JSON.parse(JSON.stringify(reviewed))).toEqual(reviewed);
+		expect(await review(request, [sandbox()], CONTEXT)).toMatchObject({ status: "denied", by: "pipeline" });
+	});
+
+	it("approves the host for a sandbox request when the deciding stage gave it", async () => {
+		const trusted = stage("rules", { outcome: "approve", access: HOST, reason: "matches rule docker" });
+
+		expect(await review(REQUEST, [trusted, sandbox()], CONTEXT)).toMatchObject({
+			request: { access: SANDBOX },
+			status: "approved",
+			by: "rules",
+			access: HOST,
+		});
+	});
+
+	it.each([
+		["a bare grant, as an older release took", NO_GRANTS],
+		["no access", undefined],
+		["a mode alone as text", "host"],
+		["an unknown mode", { mode: "root" }],
+		["a sandbox with no grant", { mode: "sandbox" }],
+		["a host with a grant", { mode: "host", grant: NO_GRANTS }],
+		["a grant with a flag missing", { mode: "sandbox", grant: { network: false, read: [], write: [] } }],
+		["a grant path that is no string", { mode: "sandbox", grant: { ...NO_GRANTS, read: [7] } }],
+	])("rejects %s before asking a reviewer, at the start and when resuming", async (_what, access) => {
+		const human = asker("human");
+		const pending = await waitingAt([human]);
+		const malformed = { ...REQUEST, access } as ReviewRequest;
+
+		await expect(review(malformed, [human], CONTEXT)).rejects.toThrow("Invalid review: review.request.access");
+		await expect(resume({ ...pending, request: malformed }, { choice: "approve" }, [human], CONTEXT)).rejects.toThrow(
+			"Invalid review: review.request.access",
+		);
+		expect(human.answers).toEqual([undefined]);
+	});
+
+	it.each([
+		["a bare grant", NO_GRANTS],
+		["an unknown mode", { mode: "root" }],
+		["a host with a grant", { mode: "host", grant: NO_GRANTS }],
+	])("fails the stage that approves %s, and denies", async (_what, access) => {
+		const approval = { outcome: "approve", access, reason: "ok" } as Reply;
+
+		expect(await review(REQUEST, [stage("model", approval)], CONTEXT)).toMatchObject({
+			status: "denied",
+			by: "model",
+			failed: true,
+			reason: expect.stringContaining("review.steps.outcome.access"),
 		});
 	});
 
@@ -195,21 +262,43 @@ describe("review", () => {
 	});
 
 	it("keeps its own copy of the access a request and an approval name", async () => {
-		const access = { network: false, unixSockets: false, read: ["/data"], write: [] as string[] };
-		const granted = { network: true, unixSockets: false, read: ["/data"], write: [] as string[] };
+		const asked = { network: false, unixSockets: false, read: ["/data"], write: [] as string[] };
+		const given = { network: true, unixSockets: false, read: ["/data"], write: [] as string[] };
+		const access: Access = { mode: "sandbox", grant: asked };
+		const granted: Access = { mode: "sandbox", grant: given };
 
 		const reviewed = await review(
 			{ ...REQUEST, access },
 			[stage("human", { outcome: "approve", access: granted, reason: "ok" })],
 			CONTEXT,
 		);
-		access.read.push("/later");
-		granted.write.push("/later");
+		asked.read.push("/later");
+		given.write.push("/later");
+		Object.assign(access, HOST);
+		Object.assign(granted, HOST);
 
+		const kept = { mode: "sandbox", grant: { network: true, unixSockets: false, read: ["/data"], write: [] } };
 		expect(reviewed).toMatchObject({
-			request: { access: { read: ["/data"], write: [] } },
-			steps: [{ outcome: { access: { network: true, read: ["/data"], write: [] } } }],
-			access: { network: true, read: ["/data"], write: [] },
+			request: { access: { mode: "sandbox", grant: { ...kept.grant, network: false } } },
+			steps: [{ outcome: { access: kept } }],
+			access: kept,
+		});
+
+		const host: Access = { mode: "host" };
+		const onHost = await review(
+			{ ...REQUEST, access: host },
+			[stage("human", { outcome: "approve", access: host, reason: "ok" })],
+			CONTEXT,
+		);
+		Object.assign(host, SANDBOX);
+
+		expect(onHost).toEqual({
+			request: { ...REQUEST, access: HOST },
+			steps: [{ stage: "human", outcome: { outcome: "approve", access: HOST, reason: "ok" } }],
+			status: "approved",
+			by: "human",
+			access: HOST,
+			reason: "ok",
 		});
 	});
 
@@ -240,7 +329,7 @@ describe("review", () => {
 			REQUEST,
 			[
 				stage("model", opinion, { advisory: true }),
-				stage("human", { outcome: "approve", access: NO_GRANTS, reason: "approved by user" }),
+				stage("human", { outcome: "approve", access: SANDBOX, reason: "approved by user" }),
 			],
 			CONTEXT,
 		);
@@ -250,7 +339,7 @@ describe("review", () => {
 	});
 
 	it("denies when a stage fails, and never reaches the stages after it", async () => {
-		const human = stage("human", { outcome: "approve", access: NO_GRANTS, reason: "ok" });
+		const human = stage("human", { outcome: "approve", access: SANDBOX, reason: "ok" });
 
 		expect(await review(REQUEST, [stage("model", fails), human], CONTEXT)).toEqual({
 			request: REQUEST,
@@ -283,7 +372,7 @@ describe("review", () => {
 			REQUEST,
 			[
 				stage("model", fails, { advisory: true }),
-				stage("human", { outcome: "approve", access: NO_GRANTS, reason: "ok" }),
+				stage("human", { outcome: "approve", access: SANDBOX, reason: "ok" }),
 			],
 			CONTEXT,
 		);
@@ -321,7 +410,7 @@ describe("a review that stops to request approval", () => {
 
 		const reviewed = await resume(await waitingAt(stages), { choice: "approve" }, stages, CONTEXT);
 
-		expect(reviewed).toMatchObject({ status: "approved", by: "human", access: NO_GRANTS, reason: "the user approved" });
+		expect(reviewed).toMatchObject({ status: "approved", by: "human", access: SANDBOX, reason: "the user approved" });
 		expect(reviewed.steps.map((step) => step.stage)).toEqual(["rules", "human"]);
 		expect(human.answers).toEqual([undefined, { choice: "approve" }]);
 		expect(before.saw).toHaveLength(1);
@@ -349,7 +438,7 @@ describe("a review that stops to request approval", () => {
 	});
 
 	it("lets the stages after decide when the stage that asked passes on its answer", async () => {
-		const after = stage("model", { outcome: "approve", access: NO_GRANTS, reason: "low risk" });
+		const after = stage("model", { outcome: "approve", access: SANDBOX, reason: "low risk" });
 		const stages = [asker("human"), after];
 
 		const reviewed = await resume(await waitingAt(stages), { unanswered: "nobody" }, stages, CONTEXT);
@@ -410,7 +499,7 @@ it.each<["edit" | "read" | "write", Grant]>([
 			kind === "edit"
 				? { kind, path: "/file", edits: [{ oldText: "a", newText: "b" }] }
 				: { kind, path: "/file", content: "+" },
-		access,
+		access: { mode: "sandbox", grant: access },
 	};
 	await expect(review(request, [human], CONTEXT)).rejects.toThrow("access");
 	expect(human.saw).toEqual([]);
@@ -419,6 +508,6 @@ it.each<["edit" | "read" | "write", Grant]>([
 it("requires review for Unix sockets alone even after a JSON round trip", async () => {
 	const plain = JSON.parse(JSON.stringify(REQUEST)) as ReviewRequest;
 	expect((await review(plain, [sandbox()], CONTEXT)).status).toBe("approved");
-	const sockets = { ...plain, access: { ...NO_GRANTS, unixSockets: true } };
+	const sockets: ReviewRequest = { ...plain, access: { mode: "sandbox", grant: { ...NO_GRANTS, unixSockets: true } } };
 	expect((await review(sockets, [sandbox()], CONTEXT)).status).toBe("denied");
 });

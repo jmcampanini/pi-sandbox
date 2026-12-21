@@ -98,53 +98,10 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		expect(existsSync(join(outside, "taken.txt"))).toBe(false);
 	});
 
-	it("streams both complete command outputs and keeps the first and last 512 KiB of each", async () => {
-		const head = Buffer.alloc(524288, 0x41);
-		const tail = Buffer.alloc(524288, 0x42);
-		const full = Buffer.concat([head, Buffer.alloc(700001, 0x43), tail]);
-		writeFileSync(join(project, "large"), full);
-		const stdout: Buffer[] = [];
-		const stderr: Buffer[] = [];
-		const result = await engine.execute(policy, command("cat large; printf x >&2; cat large >&2"), NO_GRANTS, {
-			onOutput: (chunk) => stdout.push(chunk),
-			onErrorOutput: (chunk) => stderr.push(chunk),
-		});
-		expect(Buffer.concat(stdout).equals(full)).toBe(true);
-		expect(Buffer.concat(stderr).equals(Buffer.concat([Buffer.from("x"), full]))).toBe(true);
-		expect(result).toMatchObject({
-			status: "completed",
-			exitCode: 0,
-			stdoutBytes: 1748577,
-			stderrBytes: 1748578,
-			stdoutTruncated: true,
-			stderrTruncated: true,
-		});
-		if (result.status !== "completed") throw Error(result.status);
-		expect(Buffer.concat([head, tail]).equals(result.stdout)).toBe(true);
-		expect(Buffer.concat([Buffer.from("x"), head.subarray(1), tail]).equals(result.stderr)).toBe(true);
-	});
-
-	it("keeps every byte through the exact command output limit, including a partially filled tail", async () => {
-		const full = Buffer.concat([Buffer.alloc(524288, 65), Buffer.alloc(524288, 66)]);
-		const partial = Buffer.concat([Buffer.alloc(524288, 67), Buffer.of(0xff)]);
-		writeFileSync(join(project, "full"), full);
-		writeFileSync(join(project, "partial"), partial);
-		const result = await engine.execute(policy, command("cat full; cat partial >&2"), NO_GRANTS);
-		expect(result).toMatchObject({
-			status: "completed",
-			exitCode: 0,
-			stdoutBytes: 1_048_576,
-			stderrBytes: 524_289,
-			stdoutTruncated: false,
-			stderrTruncated: false,
-		});
-		if (result.status !== "completed") throw Error(result.status);
-		expect(full.equals(result.stdout)).toBe(true);
-		expect(partial.equals(result.stderr)).toBe(true);
-	});
-
-	it("rejects nonregular inputs before starting a file read", async () => {
-		const op = { kind: "read", path: "/dev/null" } as const;
+	it.each([
+		{ kind: "read", path: "/dev/null" },
+		{ kind: "write", path: "/dev/null", content: Buffer.from("unused") },
+	] as const)("rejects nonregular targets before starting a file $kind", async (op) => {
 		const failure = { status: "failed", reason: { code: "invalid_operation", path: op.path } };
 		expect(await engine.checkAccess(policy, op, NO_GRANTS)).toMatchObject(failure);
 		expect(await engine.execute(policy, op, NO_GRANTS)).toMatchObject(failure);
@@ -184,51 +141,6 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		expect(Buffer.from(result.stdout).toString()).toContain("Linux");
 		const grant = { ...NO_GRANTS, read: [path] };
 		expect(await engine.checkAccess(policy, command("cat /proc/version"), grant)).toEqual({ status: "within-policy" });
-	});
-
-	it("returns the entire file when streaming a large read", async () => {
-		const path = join(project, "large");
-		const content = Buffer.alloc(1_048_577, 0xff);
-		writeFileSync(path, content);
-		const chunks: Buffer[] = [];
-		const result = await engine.execute(policy, { kind: "read", path }, NO_GRANTS, {
-			onOutput: (chunk) => chunks.push(chunk),
-		});
-		expect(result).toMatchObject({ status: "completed", stdoutBytes: 1_048_577, stdoutTruncated: false });
-		if (result.status !== "completed") throw Error(result.status);
-		expect(content.equals(result.stdout)).toBe(true);
-		expect(content.equals(Buffer.concat(chunks))).toBe(true);
-	});
-
-	it.each(["timed-out", "cancelled"] as const)("keeps partial output when %s", async (status) => {
-		const controller = new AbortController();
-		const result = await engine.execute(policy, command("printf partial; sleep 60"), NO_GRANTS, {
-			signal: controller.signal,
-			timeoutSeconds: 0.75,
-			onOutput: () => {
-				if (status === "cancelled") controller.abort();
-			},
-		});
-		expect(result).toEqual({
-			status,
-			stdout: Buffer.from("partial"),
-			stdoutBytes: 7,
-			stdoutTruncated: false,
-			stderr: Buffer.alloc(0),
-			stderrBytes: 0,
-			stderrTruncated: false,
-		});
-	});
-
-	it("starts nothing for a call already cancelled or given an invalid timeout", async () => {
-		const op = command("touch unexpected");
-		const cancelled = await engine.execute(policy, op, NO_GRANTS, { signal: AbortSignal.abort() });
-		expect(cancelled).toMatchObject({ status: "cancelled", stdoutBytes: 0, stderrBytes: 0 });
-		for (const timeoutSeconds of [0, -1, NaN, Infinity, 2_147_484]) {
-			const result = await engine.execute(policy, op, NO_GRANTS, { timeoutSeconds });
-			expect(result).toMatchObject({ status: "failed", reason: { code: "invalid_operation" } });
-		}
-		expect(existsSync(join(project, "unexpected"))).toBe(false);
 	});
 
 	it("distinguishes missing inputs from missing policy paths before and during execution", async () => {
@@ -473,6 +385,11 @@ describe.skipIf(unavailable)("sandbox execution", () => {
 		const hidden: Policy = { ...policy, paths: [...policy.paths, { path: runtime, mode: "deny" }] };
 		const op = { kind: "read", path: join(outside, "reader's notes.txt") } as const;
 		expect(await engine.checkAccess(hidden, op, NO_GRANTS)).toMatchObject({
+			status: "failed",
+			reason: { code: "unavailable_runtime", path: runtime },
+		});
+		const readRuntime = { kind: "read", path: runtime } as const;
+		expect(await engine.checkAccess(hidden, readRuntime, { ...NO_GRANTS, read: [runtime] })).toMatchObject({
 			status: "failed",
 			reason: { code: "unavailable_runtime", path: runtime },
 		});

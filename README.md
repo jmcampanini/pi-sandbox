@@ -15,7 +15,7 @@ On Linux, install Bubblewrap in `/usr/bin`, `/bin` or `/usr/local/bin`. Its exec
 
 Create one engine and inspect `engine.limitations` before accepting work. Creation rejects if no supported sandbox is available. Supply the current policy on every call. Policy paths must be unique, absolute, normalized, exist on disk and have symbolic links resolved. Ordinary paths default to read access. A more specific rule can override its parent. A locked `deny` or `read` rule caps the access of all descendants, even under a grant.
 
-A deny rule can be overridden by an approved grant. Use a locked deny for credentials and trusted harness state that must remain inaccessible.
+An approved sandbox grant can override an unlocked deny. Use a locked deny for credentials and trusted harness state. These protections apply only inside the sandbox. If they must hold for every action, keep host execution disabled in your harness.
 
 ```ts
 import { realpathSync } from "node:fs";
@@ -85,11 +85,11 @@ If the policy hides the Node executable, sandboxed file operations cannot start.
 
 ```ts
 import { join } from "node:path";
-import { gitWorktree, ifExists, type GitDirs } from "@jmcampanini/pi-sandbox/agent-kit";
+import { gitWorktree, ifExists } from "@jmcampanini/pi-sandbox/agent-kit";
 
 function openProject(project: string, home: string, scratch: string, session: string) {
   const git = gitWorktree(project);
-  const policy = (approvedMove?: GitDirs): Policy => ({
+  const policy = (): Policy => ({
     network: false,
     unixSockets: false,
     paths: [
@@ -98,7 +98,7 @@ function openProject(project: string, home: string, scratch: string, session: st
       { path: scratch, mode: "write" },
       { path: session, mode: "deny", locked: true },
       { path: realpathSync(process.execPath), mode: "read", locked: true },
-      ...git.rules({ mode: "write", approvedMove }),
+      ...git.rules({ mode: "write" }),
       ...ifExists({ path: join(home, ".cache", "tool"), mode: "write" }),
       ...ifExists({ path: join(project, ".env"), mode: "deny", locked: true }),
     ],
@@ -107,26 +107,24 @@ function openProject(project: string, home: string, scratch: string, session: st
 }
 ```
 
-Set `TMPDIR` and tool-specific cache variables in the command environment. If a tool needs libraries or scripts under the hidden home, add their resolved paths explicitly. On macOS, reopening a descendant allows metadata lookup on its hidden ancestors so programs can resolve the path. The contents of sibling files remain hidden.
+Set `TMPDIR` and tool-specific cache variables in the command environment. If a tool needs libraries or scripts under the hidden home, add their resolved paths explicitly. On Linux, the directories between a hidden directory and a reopened project are read-only. This prevents temporary writes there from appearing to succeed and then disappearing. On macOS, reopening a descendant allows metadata lookup on its hidden ancestors so programs can resolve the path. The contents of sibling files remain hidden.
 
 `ifExists` omits a missing path for this policy build. It throws for invalid rules, inaccessible paths and broken or replaceable symbolic links. It cannot protect a future name. For example, a command can create a missing `.env` in a writable project. The next policy build will protect it. Keep mandatory rules unconditional so a missing path stops execution.
 
-Pass the resolved, top-level checkout directory to `gitWorktree(project)`. It reads Git metadata without running Git. It supports an ordinary `.git` directory or a linked checkout whose Git directory sits directly under `<commonDir>/worktrees` and points back to the checkout. A bare repository cannot serve as `project`. Symlinked `.git` entries, submodules and `--separate-git-dir` layouts are unsupported. If discovery, `moved()` or `rules()` throws, stop and verify the checkout before trying again. This includes missing pointer targets and moves between overlapping shared directories.
+Pass the resolved, top-level checkout directory to `gitWorktree(project)`. It reads Git metadata without running Git. It supports an ordinary `.git` directory or a linked checkout whose Git directory sits directly under `<commonDir>/worktrees` and points back to the checkout. A bare repository cannot serve as `project`. Symlinked `.git` entries, submodules and `--separate-git-dir` layouts are unsupported. If discovery or `rules()` throws, stop and verify the checkout before trying again.
 
 Give the project its own rule. Use `mode: "read"` for Git inspection. Writing from a linked worktree requires access to the shared repository, so `mode: "write"` covers the whole common directory, including other worktrees' metadata. In the common directory and each directory under its `worktrees` folder, the helper locks existing `config`, `config.worktree`, `hooks`, `gitdir` and `commondir` entries to read-only access. It also locks the linked checkout's `.git` pointer. Missing files and hooks configured outside those directories need separate protection.
 
 These locks can prevent `git worktree move`, `remove`, `prune` and `repair` from finishing. A move or removal can change the checkout before Git fails to update its metadata. Keep worktree administration separate from sandboxed editing and commits. A grant cannot override these locks.
 
-Keep the handle from the trusted checkout. Its `git.gitDir` and `git.commonDir` hold the original paths. If `git.moved()` returns a new pair, stop the original action. The policy now hides both metadata directories, including config and hooks. Save the returned pair with the pending call and show both pairs to the reviewer.
-
-For one Git command, request the new common directory in `read` or `write` and require fresh approval. Only after approval, pass the saved pair as `approvedMove` when building that call's execution policy. This restores read-only locks on the new config and hooks. The command still needs its approved grant. If either destination has changed again, the policy build throws. The original trusted handle stays pinned.
+Keep the handle from the trusted checkout. If either Git directory changes, `git.rules()` throws. Inspect the new location and obtain permission before trusting it. Then call `gitWorktree(project)` again, rebuild the policy and review the action again.
 
 Use `absolutePath(path, { cwd, home })` to expand a path once. For a configured alias, save `pinPath(path, { cwd, home })` and use its `.path`. Before execution, `redirected([pin])` returns `{ path, to }` if it detects a change. Stop and review that destination. An `undefined` result can also occur when a link cannot be resolved. Always check access and let execution recheck the path.
 
 
 ### Review an action
 
-The harness chooses the stages and their order. Call `checkAccess` first. The `sandbox()` stage trusts the declared grant and approves requests without extras. Execution independently checks the current policy. The remaining requests go to `human()`. The first example's read-only workspace makes this write wait for approval.
+The harness chooses the stages and their order. Agent Kit uses an `Access` value for both the request and the approval. The default is `{ mode: "sandbox", grant: NO_GRANTS }`. Call `checkAccess` first. The `sandbox()` stage trusts the declared grant and approves requests without extras. Execution independently checks the current policy. The remaining requests go to `human()`. The first example's read-only workspace makes this write wait for approval.
 
 ```ts
 import {
@@ -135,13 +133,14 @@ import {
 
 const stages = [sandbox(), human()];
 const action = { kind: "write", path: `${cwd}/report.txt`, content: "report\n" } as const;
-const access = await checkAccess(policy, action, NO_GRANTS, { engine });
-if (access.status === "refused" || access.status === "failed") {
-  throw new Error(access.reason.message);
+const standard = { mode: "sandbox", grant: NO_GRANTS } as const;
+const checked = await checkAccess(policy, action, standard, { engine });
+if (checked.status === "refused" || checked.status === "failed") {
+  throw new Error(checked.reason.message);
 }
 const request = {
   action,
-  access: access.status === "needs-grant" ? access.grant : NO_GRANTS,
+  access: checked.access,
   reason: "Save the build report.",
 };
 const record = await review(request, stages, { policy });
@@ -155,9 +154,11 @@ if (record.status === "waiting") {
 }
 ```
 
+Agent Kit returns `checked.access` on `within-policy`, `needs-grant` and `needs-host-approval`. Pass it directly to review. Malformed access returns `refused` with `invalid_grant`. Review, rule construction, record parsing and execution reject malformed access with an exception. The engine API still uses a bare `Grant`. For a sandboxed action, Agent Kit passes the approved grant to the engine. Every Agent Kit execution result includes `mode`, even when execution fails.
+
 The harness renders the approval. Show the action, requested access, optional reason and earlier decisions. Include the working directory for a command and the proposed contents or diff for a write or edit. Check the harness's cancellation signal before presenting or resuming an approval. Cancellation must not be mistaken for a user's denial.
 
-Store reviews in trusted storage under the harness's own call ID. `ReviewRequest` and `Review` are JSON values. They can contain full file contents, commands and reviewer decisions. Execution output contains bytes, so encode it separately for JSON storage. `parseReview` validates the structure of a decoded value and throws on malformed or obsolete records, including old records with a `question`. It cannot authenticate an approval. If validation fails, discard the record and start a new review.
+Store reviews in trusted storage under the harness's own call ID. `ReviewRequest` and `Review` are JSON values. They can contain full file contents, commands and reviewer decisions. Execution output contains bytes, so encode it separately for JSON storage. `parseReview` validates the structure of a decoded value and throws on malformed or obsolete records, including records that use a bare grant as `access` or contain a `question`. It cannot authenticate an approval. If validation fails, discard the record and start a new review.
 
 ```ts
 async function answerReview(saved: string, answer: Answer, currentPolicy: Policy) {
@@ -177,7 +178,7 @@ Resume with the same ordered stages, unique nonblank IDs and current context. Ex
 
 ### Edits and commands
 
-An edit describes each replacement in `edits`. The helper reads and applies them in a single sandboxed call. A missing match returns `edit_not_found`, duplicate matches return `edit_ambiguous` and intersecting matches return `edit_overlap`.
+An edit describes each replacement in `edits`. The helper reads and applies them in a single call. A missing match returns `edit_not_found`, duplicate matches return `edit_ambiguous` and intersecting matches return `edit_overlap`.
 
 ```ts
 import { type Action } from "@jmcampanini/pi-sandbox/agent-kit";
@@ -189,10 +190,30 @@ const edit: Action = {
 };
 const build: Action = { kind: "run", cwd, command: "npm ci" };
 const extras = { ...NO_GRANTS, write: [cwd], network: true };
-const buildCheck = await checkAccess(policy, build, extras, { engine });
+const buildCheck = await checkAccess(policy, build, { mode: "sandbox", grant: extras }, { engine });
 ```
 
 Let the caller declare command extras and a reason up front. A command may request existing files or directories in `read` and `write`, IP networking with `network`, or local sockets with `unixSockets`. Review what the access check returns. The optional `blockHint(stderrText, policy)` interprets command diagnostics and can be mistaken.
+
+
+### Host execution
+
+Host execution runs with the permissions of the harness account. Sandbox path locks, network controls and process isolation do not apply. Allow this mode only if the reviewer may authorize that level of access. If your harness requires confinement, reject host requests and host approvals, including those from rules or custom stages, before execution.
+
+To request it for one `run`, `read`, `write` or `edit`, pass `{ mode: "host" }` to Agent Kit. A host request carries no grant. The check validates the operation and returns `needs-host-approval` on success. The check runs nothing. Host checks and host execution work without a sandbox installation. For sandbox actions, omitting the engine lets Agent Kit create one on demand. If discovery fails, the call rejects.
+
+```ts
+const inspect = { kind: "run", cwd, command: "pwd" } as const;
+const hostCheck = await checkAccess(policy, inspect, { mode: "host" });
+if (hostCheck.status === "needs-host-approval") {
+  const pending = await review({ action: inspect, access: hostCheck.access }, stages, { policy });
+  console.log(pending.status);
+}
+```
+
+`sandbox()` passes a host request to the next stage. Human and model approvals keep the requested mode. Show clearly when an action would run on the host. A sandbox refusal, a failed command or an unavailable sandbox never triggers a host retry. A harness can start a separate review to request host execution.
+
+`execute` follows the approval's `access.mode`. Host actions recheck their inputs and use the same file helper, output capture, cancellation, deadlines and process group cleanup. An approved host write creates missing parent directories if the account has permission. Host commands inherit the environment unless you pass `env`. A detached host process can outlive the call on either system.
 
 
 ### Choose reviewers
@@ -204,13 +225,21 @@ import { rules } from "@jmcampanini/pi-sandbox/agent-kit";
 
 const commands = rules({ rules: [
   { words: ["git", "push"], outcome: "deny", reason: "Publish through CI." },
-  { words: ["git", "status"], outcome: "approve", access: NO_GRANTS },
+  { words: ["git", "status"], outcome: "approve", access: standard },
   { words: ["pwd"], outcome: "helper" },
 ] });
 const status = { kind: "run", command: "git status", cwd } as const;
-const decision = await review({ action: status, access: NO_GRANTS }, [commands, sandbox(), human()], { policy });
+const decision = await review({ action: status, access: standard }, [commands, sandbox(), human()], { policy });
 console.log(decision.status);
 ```
+
+A rule can automatically approve a host action even for a sandbox request. A prefix covers **every argument** that follows it, including arguments that can run other programs. Only configure such a rule when you trust that whole family of commands. For example, this JSON approves the host's working directory command.
+
+```json
+{ "words": ["/bin/pwd"], "outcome": "approve", "access": { "mode": "host" } }
+```
+
+A matching denial wins. For a plain command line, the longest matching approval prefixes apply per command. Host approval requires every command to have a host approval, including commands that would otherwise count as helpers. Mixed host and sandbox approvals, helper-only companions and unrecognized shell constructs pass to later stages. For sandbox rules the common grant must cover the request. A sandbox rule cannot approve a host request.
 
 The default stage IDs are `rules`, `sandbox`, `human` and `model`. Stages that pass leave the decision to later stages. If no stage decides, the pipeline denies the request.
 
@@ -259,7 +288,7 @@ if (assessment.status === "denied") console.log(assessment.reason);
 In `automatic`, the model can decide requests that reach it. In `assisted`, it records advice in `steps` and a person decides. For a human fallback on model failure only, put `model({ ...settings, onError: "pass" })` before `human()`. An explicit model denial still ends that review.
 
 - `host.evidence()` supplies events oldest first, excluding the pending call. Use `user` for the person's own prompts and `unverified-user` for injected messages. Tool calls have a tool name and one line of JSON input. Tool results include the tool name and output.
-- `host.connect(model)` returns an async function taking a prompt and abort signal. Send `prompt.system` as the system message and `prompt.userMessageParts` in order as a single user message. Return the model's text. The verdict needs `outcome` (`"allow"` or `"deny"`), `risk_level`, `user_authorization` and `rationale`.
+- `host.connect(model)` returns an async function taking a prompt and abort signal. Send `prompt.system` as the system message and `prompt.userMessageParts` in order as a single user message. Return the model's text as one bare JSON object with exactly four fields. Use `outcome` (`"allow"` or `"deny"`), `risk_level` (`"low"`, `"medium"`, `"high"` or `"critical"`), `user_authorization` (`"unknown"`, `"low"`, `"medium"` or `"high"`) and a nonblank string `rationale`. The stage asks once. Extra fields, Markdown fences, malformed responses and a 90-second timeout count as failures.
 - Implement `host.progress(message)` for status updates and supply an `AbortSignal` as `host.cancelled` for cancellation. A cancelled reviewer counts as a stage failure. With default settings this yields a denial with `failed: true`. Check the harness's abort signal to distinguish cancellation from a service error.
 - For a model denial, `denyingVerdict(record)` exposes the structured verdict. The model's verdict records its assessment. The review stage can still deny an allow verdict when its risk thresholds require it.
 

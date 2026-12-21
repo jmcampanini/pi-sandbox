@@ -31,7 +31,7 @@ function scratch(): string {
 
 async function mutate(operation: "write" | "edit", path: string, content: string, createFrom?: string): Promise<void> {
 	const [program, ...args] = helperProgram(operation, path, createFrom);
-	const helper = spawn(program!, args, { cwd: "/", stdio: ["pipe", "ignore", "pipe"], env: { BUN_BE_BUN: "1" } });
+	const helper = spawn(program, args, { cwd: "/", stdio: ["pipe", "ignore", "pipe"], env: { BUN_BE_BUN: "1" } });
 	const said: Buffer[] = [];
 	helper.stderr.on("data", (part: Buffer) => said.push(part));
 	helper.stdin.end(content);
@@ -41,7 +41,7 @@ async function mutate(operation: "write" | "edit", path: string, content: string
 
 async function interruptWrite(target: string, createFrom?: string): Promise<void> {
 	const [program, ...args] = helperProgram("write", target, createFrom);
-	const helper = spawn(program!, args, { stdio: ["pipe", "ignore", "ignore"], env: { BUN_BE_BUN: "1" } });
+	const helper = spawn(program, args, { stdio: ["pipe", "ignore", "ignore"], env: { BUN_BE_BUN: "1" } });
 	helper.stdin.write("half of the new");
 	await sleep(500);
 	helper.kill("SIGKILL");
@@ -68,6 +68,12 @@ it("fails without creating missing parent directories", async () => {
 		causeCode: "ENOENT",
 	});
 	expect(existsSync(join(root, "a"))).toBe(false);
+});
+
+it("rejects a nonregular file even if it reaches the write helper", async () => {
+	await expect(mutate("write", "/dev/null", "unused")).rejects.toMatchObject({
+		code: "invalid_operation",
+	});
 });
 
 it("creates nothing through a link that took the place of a missing directory", async () => {

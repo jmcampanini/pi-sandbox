@@ -1,8 +1,10 @@
-import { RUNTIME } from "./backend.ts";
+import { realpathSync } from "node:fs";
 import { applyEdits } from "./edit.ts";
 import type { Failure } from "./operations.ts";
 
 type FileOperation = "read" | "write" | "edit";
+
+export const RUNTIME = realpathSync(process.execPath);
 
 /**
  * The helper's whole program, handed over as text because a file in the project is one a sandboxed command could
@@ -12,11 +14,6 @@ const SCRIPT = String.raw`
 const fs = require("node:fs");
 const { basename, dirname, join, relative, sep } = require("node:path");
 const [operation, path, createFrom] = process.argv.slice(-3);
-const input = () =>
-	new Promise((resolve, reject) => {
-		const parts = [];
-		process.stdin.on("data", (part) => parts.push(part)).on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
-	});
 const applyEdits = ${applyEdits.toString()};
 const regularFile = (descriptor) => {
 	const stats = fs.fstatSync(descriptor);
@@ -24,7 +21,6 @@ const regularFile = (descriptor) => {
 	return stats;
 };
 const editFile = (descriptor, edits) => {
-	regularFile(descriptor);
 	const original = fs.readFileSync(descriptor);
 	let text;
 	try {
@@ -41,69 +37,76 @@ const editFile = (descriptor, edits) => {
 const enter = (expected, name = expected) => {
 	process.chdir(name);
 	if (process.cwd() !== expected) {
-		const message = "ELOOP: a link now stands on the way to " + path + ", so nothing was written. Check where the path leads before writing again.";
+		const message = "ELOOP: a link now stands on the way to " + path + ". Check where the path leads before trying again.";
 		throw Object.assign(new Error(message), { code: "ELOOP" });
+	}
+};
+const openFile = (flags) => {
+	const folder = dirname(path);
+	let name = basename(path);
+	try {
+		if (createFrom) {
+			let parent = createFrom;
+			enter(parent);
+			for (const part of relative(parent, folder).split(sep)) {
+				try {
+					fs.mkdirSync(part);
+				} catch (error) {
+					if (error.code !== "EEXIST" || !fs.lstatSync(part).isDirectory()) throw error;
+				}
+				parent = join(parent, part);
+				enter(parent, part);
+			}
+		} else {
+			enter(folder);
+		}
+	} catch (error) {
+		if (createFrom || error.code !== "EPERM" || process.platform !== "darwin") throw error;
+		// Seatbelt hides the folder and opens only the file, and it checks where the open leads itself.
+		name = path;
+	}
+	const { O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+	try {
+		return fs.openSync(name, flags | O_NOFOLLOW | O_NONBLOCK, 0o666);
+	} catch (error) {
+		error.message = error.message.replace("'" + name + "'", () => "'" + path + "'");
+		throw error;
 	}
 };
 const run = async () => {
 	if (operation !== "read") {
-		const content = await input();
-		const folder = dirname(path);
-		let name = basename(path);
+		const content = fs.readFileSync(0);
+		const { O_RDWR, O_WRONLY, O_CREAT } = fs.constants;
+		const descriptor = openFile(operation === "edit" ? O_RDWR : O_WRONLY | O_CREAT);
 		try {
-			if (createFrom) {
-				let parent = createFrom;
-				enter(parent);
-				for (const part of relative(parent, folder).split(sep)) {
-					try {
-						fs.mkdirSync(part);
-					} catch (error) {
-						if (error.code !== "EEXIST" || !fs.lstatSync(part).isDirectory()) throw error;
-					}
-					parent = join(parent, part);
-					enter(parent, part);
-				}
-			} else {
-				enter(folder);
-			}
-		} catch (error) {
-			if (createFrom || error.code !== "EPERM" || process.platform !== "darwin") throw error;
-			// Seatbelt hides the folder and opens only the file, and it checks where the open leads itself.
-			name = path;
-		}
-		const { O_RDWR, O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = fs.constants;
-		let descriptor;
-		try {
-			const flags = operation === "edit" ? O_RDWR : O_WRONLY | O_CREAT | O_TRUNC;
-			descriptor = fs.openSync(name, flags | O_NOFOLLOW, 0o666);
-		} catch (error) {
-			error.message = error.message.replace("'" + name + "'", () => "'" + path + "'");
-			throw error;
-		}
-		try {
+			regularFile(descriptor);
 			if (operation === "edit") editFile(descriptor, JSON.parse(content.toString("utf8")));
-			else fs.writeFileSync(descriptor, content);
+			else {
+				fs.ftruncateSync(descriptor);
+				fs.writeFileSync(descriptor, content);
+			}
 		} finally {
 			fs.closeSync(descriptor);
 		}
 	} else {
-		const descriptor = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		const descriptor = openFile(fs.constants.O_RDONLY);
 		const stats = regularFile(descriptor);
 		const end = stats.size > 0 ? { end: stats.size - 1 } : {};
-		await new Promise((resolve, reject) => {
-			fs.createReadStream(null, { fd: descriptor, ...end }).on("error", reject).on("end", resolve).pipe(process.stdout);
-		});
+		await require("node:stream/promises").pipeline(
+			fs.createReadStream(null, { fd: descriptor, ...end }),
+			fs.createWriteStream(null, { fd: 1, autoClose: false }),
+		);
 	}
 };
 run().catch((error) => {
 	const { code, message, editIndex, conflictingIndex, occurrences } = error;
-	process.stderr.write(JSON.stringify({ code, message, editIndex, conflictingIndex, occurrences }));
+	fs.writeFileSync(2, JSON.stringify({ code, message, editIndex, conflictingIndex, occurrences }));
 	process.exitCode = 1;
 });
 `;
 
 /** The program that does `operation` to `path`. */
-export function helperProgram(operation: FileOperation, path: string, createFrom = ""): string[] {
+export function helperProgram(operation: FileOperation, path: string, createFrom = ""): [string, ...string[]] {
 	return [RUNTIME, "-e", SCRIPT, operation, path, operation === "write" ? createFrom : ""];
 }
 
@@ -130,6 +133,6 @@ export function failure(said: string, path: string): Failure {
 	return {
 		code: "execution",
 		path,
-		message: `The sandbox could not run the file operation. ${said.trim() || "It ended with no message."}`,
+		message: `The file operation could not run. ${said.trim() || "It ended with no message."}`,
 	};
 }
