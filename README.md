@@ -154,7 +154,7 @@ if (record.status === "waiting") {
 }
 ```
 
-Agent Kit returns `checked.access` on `within-policy`, `needs-grant` and `needs-host-approval`. Pass it directly to review. Malformed access returns `refused` with `invalid_grant`. Review, rule construction and record parsing throw on malformed access. The engine API still uses a bare `Grant`. For a sandboxed action, Agent Kit passes the approved grant to the engine. Every Agent Kit execution result includes `mode`, even when execution fails.
+Agent Kit returns `checked.access` on `within-policy`, `needs-grant` and `needs-host-approval`. Pass it directly to review. Malformed access returns `refused` with `invalid_grant`. Review, rule construction, record parsing and execution reject malformed access with an exception. The engine API still uses a bare `Grant`. For a sandboxed action, Agent Kit passes the approved grant to the engine. Every Agent Kit execution result includes `mode`, even when execution fails.
 
 The harness renders the approval. Show the action, requested access, optional reason and earlier decisions. Include the working directory for a command and the proposed contents or diff for a write or edit. Check the harness's cancellation signal before presenting or resuming an approval. Cancellation must not be mistaken for a user's denial.
 
@@ -213,7 +213,7 @@ if (hostCheck.status === "needs-host-approval") {
 
 `sandbox()` passes a host request to the next stage. Human and model approvals keep the requested mode. Show clearly when an action would run on the host. A sandbox refusal, a failed command or an unavailable sandbox never triggers a host retry. A harness can start a separate review to request host execution.
 
-`execute` follows the approval's `access.mode`. Host actions recheck their inputs and use the same file helper, output capture, cancellation, deadlines and process group cleanup. Host commands inherit the environment unless you pass `env`. A detached host process can outlive the call on either system.
+`execute` follows the approval's `access.mode`. Host actions recheck their inputs and use the same file helper, output capture, cancellation, deadlines and process group cleanup. An approved host write creates missing parent directories if the account has permission. Host commands inherit the environment unless you pass `env`. A detached host process can outlive the call on either system.
 
 
 ### Choose reviewers
