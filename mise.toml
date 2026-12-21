@@ -8,7 +8,7 @@ lockfile_platforms = ["linux-x64", "macos-arm64"]
 # Each tool a task runs is pinned to an exact version, the latest release of its supported line, so every machine runs the same build.
 # package-lock.json locks tsc, vitest, oxlint, oxlint-tsgolint, and oxfmt, so they have no pin here.
 [tools]
-arbitre = { version = "3.0.0", workflow = "release-v3.yaml@refs/heads/main" }
+arbitre = { version = "3.1.0", workflow = "release-v3.yaml@refs/heads/main" }
 node = "26.15.1"
 "npm:markdownlint-cli2" = "0.25.0"
 
