@@ -34,6 +34,6 @@ url = "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz"
 
 [[tools."npm:markdownlint-cli2"]]
 version = "0.25.0"
-aube = { path = ".mise/locks/npm-markdownlint-cli2/0.25.0", digest = "sha256:190148a2d83bce0a37503a44e4b20065e36988d45cebd10369d40474d9addb33" }
+aube = { path = ".mise/locks/npm-markdownlint-cli2/0.25.0", digest = "sha256:8ed66568aefad5d5c088ff40d06945e1ff1ca1268cc9e721ade93206b3d05092" }
 backend = "npm:markdownlint-cli2"
 specifiers = ["0.25.0"]
